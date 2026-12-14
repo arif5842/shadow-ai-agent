@@ -1,0 +1,71 @@
+{
+  "app": {
+    "name": "SHADOW",
+    "version": "0.1.0",
+    "host": "127.0.0.1",
+    "port": 8765
+  },
+  "mode": "AUTOMATIC",
+  "language": "hinglish",
+  "ai": {
+    "provider_priority": [
+      "gemini",
+      "nvidia",
+      "groq",
+      "ollama"
+    ],
+    "budgets": {
+      "gemini": 500000,
+      "nvidia": 200000,
+      "groq": 200000
+    },
+    "cache_ttl_hours": 24,
+    "swarm_min_free_ram_gb": 3.0,
+    "ollama": {
+      "base_url": "http://127.0.0.1:11434",
+      "idle_unload_seconds": 300,
+      "max_param_billions": 3
+    },
+    "models": {
+      "gemini": {
+        "primary": "gemini-3.5-flash-lite",
+        "fallback": "gemini-3.1-flash-lite"
+      },
+      "nvidia": {
+        "primary": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "fallback": "google/gemma-3-12b-it"
+      },
+      "groq": {
+        "primary": "qwen/qwen3.8-27b",
+        "fallback": "openai/gpt-oss-20b"
+      },
+      "ollama": {
+        "chat": "llama3.2:1b",
+        "coding": "qwen2.5-coder:1.5b",
+        "fallback_3b": "qwen2.5:3b"
+      }
+    }
+  },
+  "voice": {
+    "enabled": true,
+    "online_tts_enabled": true,
+    "wake_word_enabled": false,
+    "rate": 1.0,
+    "pitch": 1.0,
+    "volume": 1.0
+  },
+  "automation": {
+    "target_monitor": 1,
+    "blur_taskbar_notifications": false,
+    "telemetry_poll_seconds": 3,
+    "approved_user_dirs": [
+      "Desktop",
+      "Downloads",
+      "Documents"
+    ]
+  },
+  "security": {
+    "require_cloud_upload_confirmation": true,
+    "backup_retention_count": 5
+  }
+}

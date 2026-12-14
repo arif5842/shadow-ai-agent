@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>SHADOW / Spatial Intelligence Console</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+  <link rel="manifest" href="/assets/manifest.json" />
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <div class="top-alerts">
+      <div id="hud-banner" class="hud-banner hidden" role="status">
+        <span id="hud-banner-text"></span>
+      </div>
+      <div id="task-resume-banner" class="hud-banner resume hidden" role="status">
+        <span id="task-resume-text"></span>
+        <div class="row">
+          <button id="task-resume-cancel" type="button" class="btn amber">CANCEL TASK</button>
+          <button id="task-resume-dismiss" type="button" class="btn">DISMISS</button>
+        </div>
+      </div>
+    </div>
+
+    <header>
+      <div class="brand">
+        <svg class="sigil" viewBox="0 0 40 44" aria-hidden="true">
+          <path d="M20 2 37 12v20L20 42 3 32V12Z M11 15 29 15 11 29 29 29 M20 2v6M20 36v6" />
+        </svg>
+        <div>
+          <strong id="ui-brand-title">SHADOW</strong>
+          <small id="ui-brand-subtitle">SPATIAL INTELLIGENCE CONSOLE</small>
+        </div>
+      </div>
+      <div class="top-status">
+        <span><i id="ws-light" class="status-light warn"></i><span id="pill-ws">WS: Connecting...</span></span>
+        <span id="pill-mode" class="chip">MODE / OFFLINE</span>
+        <span id="pill-exec" class="chip cyan">CHAIN MODE</span>
+        <span id="pill-provider" class="chip">PROVIDER / LOCAL</span>
+        <span id="pill-fastpath" class="chip amber hidden">&#9889; FAST-PATH</span>
+        <button id="btn-hide-hud" type="button" class="chip">HIDE HUD</button>
+        <button id="btn-exit-shadow" type="button" class="chip amber">EXIT SHADOW</button>
+        <span class="clock" id="clock">00:00:00</span>
+      </div>
+    </header>
+
+    <nav aria-label="SHADOW modules">
+      <button type="button" data-tab="home" aria-pressed="true" class="active">HOME</button>
+      <button type="button" data-tab="chat" aria-pressed="false">CHAT</button>
+      <button type="button" data-tab="pc" aria-pressed="false">PC MONITOR</button>
+      <button type="button" data-tab="ai" aria-pressed="false">AI MONITOR</button>
+      <button type="button" data-tab="security" aria-pressed="false">SECURITY</button>
+      <button type="button" data-tab="evolution" aria-pressed="false">EVOLUTION</button>
+      <button type="button" data-tab="settings" aria-pressed="false">SETTINGS</button>
+      <span class="nav-note" id="nav-provider-note">LOCALHOST 127.0.0.1:8765 · ZERO CDN</span>
+    </nav>
+
+    <section class="main">
+      <!-- LEFT COLUMN -->
+      <aside class="stack">
+        <section class="panel">
+          <h2>01 / SYSTEM MATRIX <span>LIVE PSUTIL</span></h2>
+          <div class="instrument">
+            <div class="row"><span>PROCESSOR</span><b id="sys-cpu">--<small>%</small></b></div>
+            <div class="track"><i id="sys-cpu-bar" style="width:0%"></i></div>
+          </div>
+          <div class="instrument">
+            <div class="row"><span>MEMORY</span><b id="sys-ram">--<small>%</small></b></div>
+            <div class="track"><i id="sys-ram-bar" style="width:0%"></i></div>
+          </div>
+          <div class="instrument">
+            <div class="row"><span>DISK USED</span><b id="sys-disk">--<small>%</small></b></div>
+            <div class="track"><i id="sys-disk-bar" style="width:0%"></i></div>
+          </div>
+          <div class="instrument">
+            <div class="row"><span>BATTERY</span><b id="sys-bat">AC</b></div>
+            <div class="track"><i id="sys-bat-bar" style="width:100%"></i></div>
+          </div>
+          <div class="footnote" id="sys-footnote">Polled every 3s via /api/status + /ws.<br>Win11/10 Desktop Telemetry.</div>
+        </section>
+
+        <section class="panel">
+          <h2>02 / PARTICLE ARRAY <span>RENDER</span></h2>
+          <div class="big">640 <small>POINTS</small></div>
+          <div class="eyebrow">SPHERICAL PROJECTION</div>
+          <div class="nodes" id="nodes"></div>
+          <div class="data-line"><span>PROJECTION</span><b>2D PERSPECTIVE</b></div>
+          <div class="data-line"><span>DEPTH LAYERS</span><b>05</b></div>
+          <div class="data-line"><span>ANIMATION</span><b id="motionState">ACTIVE</b></div>
+        </section>
+      </aside>
+
+      <!-- CENTER SPATIAL CORE + SUB-PANELS -->
+      <section class="core" id="core">
+        <canvas id="scene" aria-label="Perspective particle sphere with tilted orbital rings and a holographic projection floor"></canvas>
+
+        <!-- HOME LAYER (DEFAULT UNOBSTRUCTED 5-LAYER CORE) -->
+        <div class="core-home-layer" data-panel="home">
+          <div class="core-top">
+            <div>
+              S / 01<br />
+              <b>SPATIAL CORE</b><br />
+              <span id="orb-parallax-label">CURSOR PARALLAX</span>
+            </div>
+            <div class="right">
+              MODE / <b id="modeLabel">OFFLINE</b><br />
+              PROVIDER / <b id="coreProviderLabel">LOCAL</b><br />
+              <span id="coreTaskLabel">CHAIN · IDLE</span>
+            </div>
+          </div>
+
+          <div class="core-title">
+            <strong>SHADOW</strong>
+            <small id="coreSubStatus">SPATIAL INTELLIGENCE CONSOLE</small>
+          </div>
+
+          <div class="core-bottom">
+            <p id="coreMessage">Boss, SHADOW Spatial Console online hai.</p>
+            <div class="controls">
+              <button id="hold" type="button" aria-pressed="false">HOLD</button>
+              <button id="scan" type="button">SCAN PULSE</button>
+              <label>DEPTH <input id="depth" type="range" min="0" max="100" value="65" aria-label="Holographic depth" /></label>
+              <span id="home-fastpath-badge" class="chip amber hidden">&#9889; fast-path</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- CHAT PANEL -->
+        <div class="subpanel-overlay" data-panel="chat">
+          <div class="subcard" style="padding:8px 12px;">
+            <h3 style="margin-bottom:4px;">
+              <span>TERMINAL CHAT LOG</span>
+              <span id="chat-task-badge" class="chip cyan">READY</span>
+            </h3>
+            <div class="track" style="margin-top:4px;"><i id="chat-task-progress" style="width:0%"></i></div>
+          </div>
+          <div id="chat-log" class="chat-log"></div>
+        </div>
+
+        <!-- PC MONITOR PANEL -->
+        <div class="subpanel-overlay" data-panel="pc">
+          <div class="subgrid-3">
+            <div class="subcard"><h3>CPU USAGE</h3><div id="pc-cpu" class="big">--%</div><div class="sub">Polled every 3s</div></div>
+            <div class="subcard"><h3>MEMORY (RAM)</h3><div id="pc-ram" class="big" style="font-size:18px;">-- MB</div><div id="pc-ram-sub" class="sub">Waiting...</div></div>
+            <div class="subcard"><h3>DISK SPACE</h3><div id="pc-disk" class="big" style="font-size:18px;">-- GB</div><div id="pc-disk-sub" class="sub">--% used</div></div>
+            <div class="subcard"><h3>BATTERY</h3><div id="pc-battery" class="big" style="font-size:20px;">--</div><div id="pc-battery-sub" class="sub">Sensor status</div></div>
+            <div class="subcard"><h3>ACTIVE WINDOW</h3><div id="pc-active-window" class="sub">Polled via fast-path / Phase 3</div></div>
+            <div class="subcard"><h3>SERVER UPTIME</h3><div id="pc-uptime" class="big">0s</div><div class="sub">Localhost Uvicorn</div></div>
+          </div>
+        </div>
+
+        <!-- AI MONITOR PANEL -->
+        <div class="subpanel-overlay" data-panel="ai">
+          <div class="subgrid-2">
+            <div class="subcard">
+              <h3>PROVIDER HEALTH &amp; DAILY BUDGETS</h3>
+              <div id="ai-budget-bars" style="display:flex;flex-direction:column;gap:8px;"></div>
+              <pre id="ai-budgets-box" class="mono-box" style="margin-top:8px;">Loading AI status...</pre>
+            </div>
+            <div class="subcard">
+              <h3>SWARM DAG &amp; SWITCH HISTORY</h3>
+              <pre id="ai-switches-box" class="mono-box">Chain Mode active.</pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- SECURITY & KEYS PANEL -->
+        <div class="subpanel-overlay" data-panel="security">
+          <div class="subgrid-2">
+            <div class="subcard">
+              <h3>TAMPER-EVIDENT HASH CHAIN</h3>
+              <p id="sec-chain-status" class="sub">Checking ledger...</p>
+              <p id="sec-lock-status" class="sub">Level 2/3 Lock: Checking...</p>
+              <div style="margin:8px 0;">
+                <button id="sec-refresh-btn" type="button" class="btn">Verify Integrity Now</button>
+              </div>
+              <pre id="sec-checksums" class="mono-box"></pre>
+            </div>
+            <div class="subcard">
+              <h3>CREDENTIAL MANAGER (DPAPI) — KEY ROTATION</h3>
+              <p id="ui-screen-record-warn" class="sub amber">Boss, is window ka screen recording band kar do.</p>
+              <p id="sec-providers-status" class="sub">Providers: checking...</p>
+              <form id="key-rotate-form" autocomplete="off" style="display:flex;flex-direction:column;gap:7px;margin-top:6px;">
+                <select id="key-rotate-provider" class="field-select">
+                  <option value="gemini">gemini</option>
+                  <option value="nvidia">nvidia</option>
+                  <option value="groq">groq</option>
+                </select>
+                <input id="key-rotate-input" type="password" autocomplete="new-password" placeholder="Enter new API key (DPAPI only)..." class="field-input" />
+                <button type="submit" class="btn">Validate &amp; Rotate Key</button>
+              </form>
+              <p id="key-rotate-msg" class="sub" style="margin-top:6px;"></p>
+            </div>
+          </div>
+          <div class="subcard">
+            <h3>CLOUD UPLOAD AUTHORIZATION HISTORY (SHA-256 ONLY)</h3>
+            <pre id="sec-cloud-history" class="mono-box">No cloud uploads recorded.</pre>
+          </div>
+        </div>
+
+        <!-- EVOLUTION & SYSTEM PANEL -->
+        <div class="subpanel-overlay" data-panel="evolution">
+          <div class="subgrid-2">
+            <div class="subcard">
+              <h3>STAGED SELF-EVOLUTION (NOT ATOMIC)</h3>
+              <p id="evo-status-line" class="sub">Checking evolution state...</p>
+              <p id="evo-backups-line" class="sub">Backups: --</p>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+                <button id="evo-refresh-btn" type="button" class="btn">Refresh</button>
+                <button id="evo-approve-btn" type="button" class="btn">Approve &amp; Promote (Level 3)</button>
+                <button id="evo-reject-btn" type="button" class="btn amber">Reject</button>
+              </div>
+            </div>
+            <div class="subcard">
+              <h3>PROACTIVE BUG PROPOSALS</h3>
+              <pre id="evo-proposals" class="mono-box">No active bug proposals.</pre>
+            </div>
+          </div>
+          <div class="subcard">
+            <h3>STAGED UNIFIED DIFF VIEWER</h3>
+            <pre id="evo-diff-viewer" class="mono-box">No staged rebuild awaiting Level 3 approval.</pre>
+          </div>
+        </div>
+
+        <!-- SETTINGS PANEL -->
+        <div class="subpanel-overlay" data-panel="settings">
+          <div class="subgrid-2">
+            <div class="subcard">
+              <h3>LANGUAGE &amp; VOICE CONTROLS</h3>
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                <label class="sub">Language:
+                  <select id="set-language" class="field-select" style="margin-left:6px;">
+                    <option value="hinglish">Hinglish</option>
+                    <option value="hindi">Hindi</option>
+                    <option value="english">English</option>
+                    <option value="urdu">Urdu (text input)</option>
+                  </select>
+                </label>
+                <label class="sub"><input id="set-voice-toggle" type="checkbox" checked /> Voice Output (TTS)</label>
+                <label class="sub"><input id="set-online-tts-toggle" type="checkbox" checked /> Online Voice (edge-tts -&gt; SAPI5 fallback)</label>
+                <label class="sub"><input id="set-wake-toggle" type="checkbox" /> Wake Word (default OFF)</label>
+                <label class="sub">Rate <span id="set-voice-rate-val">1.0x</span>:
+                  <input id="set-voice-rate" type="range" min="0.6" max="1.6" step="0.1" value="1.0" />
+                </label>
+                <label class="sub">Pitch <span id="set-voice-pitch-val">1.0x</span>:
+                  <input id="set-voice-pitch" type="range" min="0.7" max="1.4" step="0.1" value="1.0" />
+                </label>
+                <label class="sub">Volume <span id="set-voice-volume-val">100%</span>:
+                  <input id="set-voice-volume" type="range" min="0.1" max="1.0" step="0.1" value="1.0" />
+                </label>
+                <div class="row" style="justify-content:flex-start;gap:8px;">
+                  <button id="btn-save-language" type="button" class="btn">Apply Language</button>
+                  <button id="btn-save-voice" type="button" class="btn">Save Voice</button>
+                </div>
+                <p id="voice-status-line" class="sub">Voice status loading...</p>
+                <p id="settings-msg" class="sub"></p>
+              </div>
+            </div>
+            <div class="subcard">
+              <h3>MONITOR, BUDGETS &amp; PRIVACY</h3>
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                <label class="sub">Target Monitor:
+                  <select id="set-monitor-select" class="field-select" style="margin-left:6px;">
+                    <option value="1">Monitor 1</option>
+                  </select>
+                </label>
+                <p id="set-monitors-list" class="sub">Monitors: loading...</p>
+                <p class="sub">Daily caps: Gemini 500K | NVIDIA 200K | Groq 200K</p>
+                <p class="sub">Cloud Upload Policy: Level 2 Confirmation Mandatory</p>
+                <button id="btn-purge-memory" type="button" class="btn amber">Clear Memory (Ledger Exempt)</button>
+                <p id="settings-privacy-msg" class="sub"></p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN -->
+      <aside class="stack">
+        <section class="panel">
+          <h2>03 / CONNECTION <span id="conn-state-label">LOCALHOST</span></h2>
+          <div class="system-row">
+            <svg class="radar" viewBox="0 0 100 100" aria-hidden="true">
+              <circle cx="50" cy="50" r="43" />
+              <circle cx="50" cy="50" r="30" />
+              <circle cx="50" cy="50" r="15" />
+              <path d="M7 50H93M50 7V93M20 20 80 80M20 80 80 20" />
+              <path class="bright" d="M50 7A43 43 0 0 1 93 50M50 35A15 15 0 0 1 65 50" />
+              <circle cx="50" cy="50" r="3" class="bright" />
+            </svg>
+            <div>
+              <div class="eyebrow">AI PROVIDER</div>
+              <div class="big" id="conn-provider" style="font-size:20px;">LOCAL</div>
+              <span class="sub" id="conn-provider-sub">Text-only / Ready</span>
+            </div>
+          </div>
+          <div class="data-line"><span>VOICE CHANNEL</span><b id="conn-voice-state">READY (HYBRID)</b></div>
+          <div class="data-line"><span>PC ACTIONS</span><b>6-GATE READY</b></div>
+          <div class="data-line"><span>ASSETS</span><b>SELF-CONTAINED</b></div>
+        </section>
+
+        <section class="panel">
+          <h2>04 / EVENT STREAM <span>LIVE LOG</span></h2>
+          <ul class="log" id="events" aria-live="polite" aria-relevant="additions"></ul>
+        </section>
+      </aside>
+    </section>
+
+    <!-- BOTTOM 3 PANELS -->
+    <section class="bottom">
+      <section class="panel terrain">
+        <h2>05 / SPATIAL FIELD <span>SYNTHETIC</span></h2>
+        <div class="eyebrow">SECTOR 07 / PROJECTION PLANE</div>
+        <canvas id="terrain" aria-label="Synthetic wireframe terrain"></canvas>
+      </section>
+
+      <section class="panel module">
+        <h2>06 / ACTIVE MODULE <span id="moduleId">01</span></h2>
+        <h3 class="module-title" id="moduleTitle">Home</h3>
+        <p class="module-text" id="moduleText">Boss, move the cursor over the core to explore its depth.</p>
+        <div class="track" style="margin-bottom:8px;"><i id="home-task-progress" style="width:0%"></i></div>
+        <div class="row">
+          <span id="date"></span>
+          <div style="display:flex;gap:5px;">
+            <button type="button" class="mode selected" data-mode-btn="OFFLINE">OFFLINE</button>
+            <button type="button" class="mode" data-mode-btn="AUTOMATIC">AUTO</button>
+            <button type="button" class="mode" data-mode-btn="ONLINE">ONLINE</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel command">
+        <h2>07 / COMMAND CHANNEL <span id="cmd-channel-badge">READY</span></h2>
+        <form id="cmd-form" class="cmd-form" autocomplete="off">
+          <button id="btn-voice-input" type="button" class="btn">MIC</button>
+          <input id="cmd-input" type="text" placeholder="Boss, command likho ya mic dabao..." autocomplete="off" />
+          <button id="btn-send-cmd" type="submit" class="btn">BHEJO</button>
+        </form>
+        <div class="row">
+          <span class="amber">Ctrl+Space | Esc | Ctrl+Shift+H</span>
+          <div style="display:flex;gap:5px;">
+            <button id="btn-barge-in" type="button" class="reset hidden">STOP VOICE</button>
+            <button id="reset" type="button" class="reset">RESET VIEW</button>
+          </div>
+        </div>
+        <div id="examples-list" class="examples-inline"></div>
+      </section>
+    </section>
+
+    <footer>
+      <span>SHADOW / SPATIAL INTELLIGENCE CONSOLE</span>
+      <span class="accent">FIVE VISUAL LAYERS · 2D CANVAS PARALLAX</span>
+      <span>OFFLINE READY / ZERO EXTERNAL CDN</span>
+    </footer>
+  </div>
+
+  <button id="hud-restore-pill" type="button" class="hud-restore-pill hidden">
+    OPEN SHADOW (HUD HIDDEN — BACKEND RUNNING)
+  </button>
+
+  <script src="/js/i18n/hinglish.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>

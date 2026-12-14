@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>SHADOW / Static Console Fallback</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+  <link rel="stylesheet" href="/css/style.css" />
+  <script>window.__SHADOW_FALLBACK__ = true;</script>
+</head>
+<body>
+  <div class="shell">
+    <div class="top-alerts">
+      <div id="hud-banner" class="hud-banner hidden" role="status"><span id="hud-banner-text"></span></div>
+      <div id="task-resume-banner" class="hud-banner resume hidden" role="status">
+        <span id="task-resume-text"></span>
+        <div class="row">
+          <button id="task-resume-cancel" type="button" class="btn amber">CANCEL TASK</button>
+          <button id="task-resume-dismiss" type="button" class="btn">DISMISS</button>
+        </div>
+      </div>
+    </div>
+
+    <header>
+      <div class="brand">
+        <svg class="sigil" viewBox="0 0 40 44" aria-hidden="true">
+          <path d="M20 2 37 12v20L20 42 3 32V12Z M11 15 29 15 11 29 29 29 M20 2v6M20 36v6" />
+        </svg>
+        <div>
+          <strong id="ui-brand-title">SHADOW</strong>
+          <small id="ui-brand-subtitle">STATIC CONSOLE FALLBACK (NO CANVAS)</small>
+        </div>
+      </div>
+      <div class="top-status">
+        <span><i id="ws-light" class="status-light warn"></i><span id="pill-ws">WS: Connecting...</span></span>
+        <span id="pill-mode" class="chip">MODE / OFFLINE</span>
+        <span id="pill-exec" class="chip cyan">CHAIN MODE</span>
+        <span id="pill-fastpath" class="chip amber hidden">&#9889; FAST-PATH</span>
+        <button id="btn-hide-hud" type="button" class="chip">HIDE HUD</button>
+        <button id="btn-exit-shadow" type="button" class="chip amber">EXIT SHADOW</button>
+      </div>
+    </header>
+
+    <nav aria-label="SHADOW modules">
+      <button type="button" data-tab="home" aria-pressed="true" class="active">HOME</button>
+      <button type="button" data-tab="chat" aria-pressed="false">CHAT</button>
+      <button type="button" data-tab="pc" aria-pressed="false">PC MONITOR</button>
+      <button type="button" data-tab="ai" aria-pressed="false">AI MONITOR</button>
+      <button type="button" data-tab="security" aria-pressed="false">SECURITY</button>
+      <button type="button" data-tab="evolution" aria-pressed="false">EVOLUTION</button>
+      <button type="button" data-tab="settings" aria-pressed="false">SETTINGS</button>
+      <span class="nav-note" id="nav-provider-note">STATIC FALLBACK · ZERO CDN</span>
+    </nav>
+
+    <section class="main">
+      <aside class="stack">
+        <section class="panel">
+          <h2>01 / SYSTEM MATRIX <span>LIVE PSUTIL</span></h2>
+          <div class="instrument"><div class="row"><span>PROCESSOR</span><b id="sys-cpu">--%</b></div><div class="track"><i id="sys-cpu-bar" style="width:0%"></i></div></div>
+          <div class="instrument"><div class="row"><span>MEMORY</span><b id="sys-ram">--%</b></div><div class="track"><i id="sys-ram-bar" style="width:0%"></i></div></div>
+          <div class="instrument"><div class="row"><span>STORAGE</span><b id="sys-disk">--%</b></div><div class="track"><i id="sys-disk-bar" style="width:0%"></i></div></div>
+          <div class="instrument"><div class="row"><span>BATTERY</span><b id="sys-bat">--</b></div><div class="track"><i id="sys-bat-bar" style="width:0%"></i></div></div>
+        </section>
+        <section class="panel">
+          <h2>02 / RENDERER <span>FALLBACK</span></h2>
+          <div class="big">STATIC</div>
+          <div class="eyebrow">NO CANVAS MODE</div>
+          <div class="data-line"><span>ASSETS</span><b>BUNDLED LOCAL</b></div>
+        </section>
+      </aside>
+
+      <section class="core" id="core">
+        <div class="core-home-layer" data-panel="home">
+          <div class="static-orb-fallback"><span>SHADOW CORE</span><small style="color:var(--amber);margin-top:6px;">STATIC FALLBACK</small></div>
+          <div class="core-bottom"><p id="coreMessage">Boss, static fallback HUD active hai.</p></div>
+        </div>
+        <div class="subpanel-overlay" data-panel="chat"><div id="chat-log" class="chat-log"></div></div>
+        <div class="subpanel-overlay" data-panel="pc"><div class="subgrid-3"><div class="subcard"><h3>CPU</h3><div id="pc-cpu" class="big">--%</div></div><div class="subcard"><h3>RAM</h3><div id="pc-ram" class="sub">--</div><div id="pc-ram-sub" class="sub">--</div></div><div class="subcard"><h3>DISK</h3><div id="pc-disk" class="sub">--</div><div id="pc-disk-sub" class="sub">--</div></div><div class="subcard"><h3>BATTERY</h3><div id="pc-battery" class="sub">--</div><div id="pc-battery-sub" class="sub">--</div></div><div class="subcard"><h3>ACTIVE WINDOW</h3><div id="pc-active-window" class="sub">--</div></div><div class="subcard"><h3>UPTIME</h3><div id="pc-uptime" class="big">0s</div></div></div></div>
+        <div class="subpanel-overlay" data-panel="ai"><div class="subgrid-2"><div class="subcard"><h3>AI BUDGETS</h3><div id="ai-budget-bars"></div><pre id="ai-budgets-box" class="mono-box"></pre></div><div class="subcard"><h3>SWITCHES</h3><pre id="ai-switches-box" class="mono-box"></pre></div></div></div>
+        <div class="subpanel-overlay" data-panel="security"><div class="subgrid-2"><div class="subcard"><h3>HASH CHAIN</h3><p id="sec-chain-status" class="sub"></p><p id="sec-lock-status" class="sub"></p><pre id="sec-checksums" class="mono-box"></pre></div><div class="subcard"><h3>KEY ROTATION (DPAPI)</h3><p id="ui-screen-record-warn" class="sub amber">Boss, is window ka screen recording band kar do.</p><form id="key-rotate-form" autocomplete="off"><select id="key-rotate-provider" class="field-select"><option value="gemini">gemini</option><option value="nvidia">nvidia</option><option value="groq">groq</option></select><input id="key-rotate-input" type="password" autocomplete="new-password" class="field-input" /><button type="submit" class="btn">Rotate</button></form><p id="key-rotate-msg" class="sub"></p></div></div><div class="subcard"><h3>CLOUD UPLOAD HISTORY</h3><pre id="sec-cloud-history" class="mono-box"></pre></div></div>
+        <div class="subpanel-overlay" data-panel="evolution"><div class="subgrid-2"><div class="subcard"><h3>STAGED EVOLUTION</h3><p id="evo-status-line" class="sub"></p><p id="evo-backups-line" class="sub"></p><button id="evo-refresh-btn" type="button" class="btn">Refresh</button><button id="evo-approve-btn" type="button" class="btn">Approve (Level 3)</button><button id="evo-reject-btn" type="button" class="btn">Reject</button></div><div class="subcard"><h3>BUG PROPOSALS</h3><pre id="evo-proposals" class="mono-box"></pre></div></div><div class="subcard"><h3>DIFF VIEWER</h3><pre id="evo-diff-viewer" class="mono-box"></pre></div></div>
+        <div class="subpanel-overlay" data-panel="settings"><div class="subgrid-2"><div class="subcard"><h3>LANGUAGE &amp; VOICE</h3><select id="set-language" class="field-select"><option value="hinglish">Hinglish</option><option value="hindi">Hindi</option><option value="english">English</option><option value="urdu">Urdu</option></select><label class="sub"><input id="set-voice-toggle" type="checkbox" checked /> Voice Output</label><button id="btn-save-language" type="button" class="btn">Apply</button><button id="btn-save-voice" type="button" class="btn">Save Voice</button><p id="voice-status-line" class="sub"></p><p id="settings-msg" class="sub"></p></div><div class="subcard"><h3>MEMORY &amp; MONITORS</h3><select id="set-monitor-select" class="field-select"><option value="1">Monitor 1</option></select><p id="set-monitors-list" class="sub"></p><button id="btn-purge-memory" type="button" class="btn amber">Clear Memory</button><p id="settings-privacy-msg" class="sub"></p></div></div></div>
+      </section>
+
+      <aside class="stack">
+        <section class="panel"><h2>03 / CONNECTION <span>LOCALHOST</span></h2><div class="data-line"><span>AI PROVIDER</span><b id="conn-provider">LOCAL</b></div><div class="data-line"><span>VOICE CHANNEL</span><b id="conn-voice-state">READY</b></div><div class="data-line"><span>ASSETS</span><b>SELF-CONTAINED</b></div></section>
+        <section class="panel"><h2>04 / EVENT STREAM <span>LIVE</span></h2><ul class="log" id="events"></ul></section>
+      </aside>
+    </section>
+
+    <section class="bottom">
+      <section class="panel"><h2>05 / SPATIAL FIELD <span>STATIC</span></h2><div class="eyebrow">FALLBACK MODE</div></section>
+      <section class="panel module"><h2>06 / ACTIVE MODULE <span id="moduleId">01</span></h2><h3 class="module-title" id="moduleTitle">Home</h3><p class="module-text" id="moduleText">Static console active.</p><div class="row"><span id="date"></span><button id="mode" class="mode" aria-pressed="false">OFFLINE</button></div></section>
+      <section class="panel command">
+        <h2>07 / COMMAND CHANNEL <span id="cmd-status">READY</span></h2>
+        <form id="cmd-form" class="cmd-form" autocomplete="off">
+          <button id="btn-voice-input" type="button" class="btn">MIC</button>
+          <input id="cmd-input" type="text" placeholder="Boss, command likho..." autocomplete="off" />
+          <button id="btn-send-cmd" type="submit" class="btn">BHEJO</button>
+        </form>
+        <div class="row"><span class="amber">Ctrl+Space | Esc | Ctrl+Shift+H</span><button id="btn-barge-in" type="button" class="reset hidden">STOP VOICE</button><div id="examples-list" class="examples-inline"></div></div>
+      </section>
+    </section>
+
+    <footer><span>SHADOW / SPATIAL INTELLIGENCE CONSOLE</span><span class="accent">STATIC FALLBACK · ZERO CDN</span><span>127.0.0.1:8765</span></footer>
+  </div>
+  <button id="hud-restore-pill" type="button" class="hud-restore-pill hidden">OPEN SHADOW (HUD HIDDEN)</button>
+  <script src="/js/i18n/hinglish.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>

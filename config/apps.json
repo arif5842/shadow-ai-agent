@@ -1,0 +1,76 @@
+{
+  "apps": {
+    "chrome": {
+      "display_name": "Google Chrome",
+      "aliases": ["chrome", "google chrome", "browser"],
+      "executables": ["chrome.exe"],
+      "launch_cmd": "chrome"
+    },
+    "edge": {
+      "display_name": "Microsoft Edge",
+      "aliases": ["edge", "msedge", "microsoft edge"],
+      "executables": ["msedge.exe"],
+      "launch_cmd": "msedge"
+    },
+    "vscode": {
+      "display_name": "Visual Studio Code",
+      "aliases": ["vscode", "vs code", "code"],
+      "executables": ["Code.exe"],
+      "launch_cmd": "code"
+    },
+    "explorer": {
+      "display_name": "File Explorer",
+      "aliases": ["explorer", "file explorer", "files"],
+      "executables": ["explorer.exe"],
+      "launch_cmd": "explorer.exe"
+    },
+    "notepad": {
+      "display_name": "Notepad",
+      "aliases": ["notepad"],
+      "executables": ["notepad.exe"],
+      "launch_cmd": "notepad.exe"
+    },
+    "calculator": {
+      "display_name": "Calculator",
+      "aliases": ["calculator", "calc"],
+      "executables": ["CalculatorApp.exe", "calc.exe"],
+      "launch_cmd": "calc.exe"
+    },
+    "terminal": {
+      "display_name": "Windows Terminal",
+      "aliases": ["terminal", "windows terminal", "wt"],
+      "executables": ["WindowsTerminal.exe"],
+      "launch_cmd": "wt.exe"
+    },
+    "powershell": {
+      "display_name": "Windows PowerShell",
+      "aliases": ["powershell", "ps"],
+      "executables": ["powershell.exe"],
+      "launch_cmd": "powershell.exe"
+    },
+    "spotify": {
+      "display_name": "Spotify",
+      "aliases": ["spotify", "music"],
+      "executables": ["Spotify.exe"],
+      "launch_cmd": "spotify:"
+    },
+    "whatsapp": {
+      "display_name": "WhatsApp Desktop",
+      "aliases": ["whatsapp", "whatsapp desktop"],
+      "executables": ["WhatsApp.exe"],
+      "launch_cmd": "whatsapp:"
+    },
+    "word": {
+      "display_name": "Microsoft Word",
+      "aliases": ["word", "winword", "ms word"],
+      "executables": ["WINWORD.EXE"],
+      "launch_cmd": "winword"
+    },
+    "excel": {
+      "display_name": "Microsoft Excel",
+      "aliases": ["excel", "ms excel"],
+      "executables": ["EXCEL.EXE"],
+      "launch_cmd": "excel"
+    }
+  }
+}
