@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "chain_policy": "quality",
+  "chains": {
+    "quality": ["gemini", "nvidia", "groq", "openrouter", "agentrouter"],
+    "free": ["openrouter", "agentrouter", "gemini"]
+  },
+  "providers": {
+    "gemini": {
+      "type": "gemini",
+      "display_name": "Google Gemini",
+      "env_key": "GEMINI_API_KEY",
+      "models": ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+      "verified": false,
+      "note": "model ids come from the plan, not from a live /models call: the stored key returned 401 on 2026-12-15. After reissuing the key run: python scripts/verify_models.py --provider gemini --write"
+    },
+    "nvidia": {
+      "type": "openai_compat",
+      "display_name": "NVIDIA NIM",
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "env_key": "NVIDIA_API_KEY",
+      "models": ["nvidia/nemotron-3.5-lightning-30b-a3b", "google/gemma-3-12b-it"],
+      "verified": true,
+      "note": "both model ids present in the live /models response on 2026-12-15"
+    },
+    "groq": {
+      "type": "openai_compat",
+      "display_name": "Groq",
+      "base_url": "https://api.groq.com/openai/v1",
+      "env_key": "GROQ_API_KEY",
+      "models": ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"],
+      "verified": false,
+      "note": "stored key returned 403 on 2026-12-15 (format ok, account/project not allowed); model ids could not be listed"
+    },
+    "openrouter": {
+      "type": "openai_compat",
+      "display_name": "OpenRouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "env_key": "OPENROUTER_API_KEY",
+      "extra_headers": {
+        "HTTP-Referer": "http://127.0.0.1:8765",
+        "X-Title": "SHADOW"
+      },
+      "models": [],
+      "verified": false,
+      "note": "no key stored yet. After adding one: python scripts/verify_models.py --provider openrouter --write"
+    },
+    "agentrouter": {
+      "type": "openai_compat",
+      "display_name": "AgentRouter",
+      "base_url": "https://agent-router.net/aggregate/openai/v1",
+      "env_key": "AGENTROUTER_API_KEY",
+      "models": [],
+      "verified": false,
+      "note": "no key stored yet. After adding one: python scripts/verify_models.py --provider agentrouter --write"
+    }
+  }
+}
