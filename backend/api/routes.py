@@ -6,22 +6,30 @@ import asyncio
 import hashlib
 import hmac
 import json
+import re
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import psutil
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel
 
-from backend.ai.brain import BrainResult, ShadowBrain
-from backend.ai.budget import BudgetManager
-from backend.ai.prompts import wrap_untrusted_content
+from backend.ai.adapters import ProviderError
+from backend.ai.brain import CLOUD_PROVIDERS, BrainResult, ShadowBrain
+from backend.ai.budget import BudgetExceededError, BudgetManager
+from backend.ai.plan_reviewer import PlanReviewer
+from backend.ai.prompts import build_system_prompt, wrap_untrusted_content
 from backend.automation.pc_controller import PCController
 from backend.automation.screen_vision import ScreenVisionEngine
 from backend.memory.database import db_session
 from backend.memory.memory_manager import MEMORY_CLEAR_PHRASES, MemoryManager
 from backend.memory.supabase_sync import DEFAULT_SUPABASE_URL, SupabaseMemorySync
 from backend.orchestrator.fast_path import FastPathMatcher, get_local_pc_stats_summary
+from backend.orchestrator.skill_manager import (
+    SkillManager,
+    SkillPermissionError,
+    SkillValidationError,
+)
 from backend.orchestrator.task_manager import TaskManager
 from backend.orchestrator.task_state_manager import TaskStateManager
 from backend.orchestrator.tool_registry import ToolRegistry
@@ -31,7 +39,8 @@ from backend.recovery.self_evolution_manager import SelfEvolutionManager
 from backend.security.key_manager import KEY_ROTATE_CMD_RE, KeyManager
 from backend.security.security_ledger import SecurityLedger
 from backend.security.security_manager import SecurityManager
-from backend.voice.voice_engine import VoiceEngine
+from backend.memory.storage_manager import StorageManager
+from backend.voice.voice_engine import SentenceStreamBuffer, VoiceEngine, split_sentences
 
 router = APIRouter()
 logger = get_logger("shadow.api")
@@ -170,6 +179,7 @@ class VoiceSettingsRequest(BaseModel):
     enabled: bool | None = None
     online_tts_enabled: bool | None = None
     wake_word_enabled: bool | None = None
+    continuous_mode: bool | None = None
     rate: float | None = None
     pitch: float | None = None
     volume: float | None = None
@@ -185,6 +195,118 @@ class VoiceSTTRequest(BaseModel):
     language: str | None = None
 
 
+class CleanupRequest(BaseModel):
+    target: str = "all"
+
+
+class CleanupWipeRequest(BaseModel):
+    confirmation: str = ""
+    level3_approved: bool = False
+
+
+def get_storage_manager_from_state(app_state: Any) -> StorageManager:
+    """Lazily initialize and attach StorageManager on FastAPI app.state."""
+    sm = getattr(app_state, "storage_manager", None)
+    if sm is None:
+        sm = StorageManager(
+            shadow_root=getattr(app_state, "shadow_root", None),
+            db_path=getattr(app_state, "db_path", None),
+            config_manager=getattr(app_state, "config_manager", None),
+            ledger=getattr(app_state, "security_ledger", None),
+        )
+        app_state.storage_manager = sm
+    return sm
+
+
+def handle_storage_chat_command(text: str, app_state: Any) -> dict[str, Any] | None:
+    """Handle Section 23.6 Hinglish storage and cleanup chat commands uniformly."""
+    lower = text.strip().lower()
+    sm = get_storage_manager_from_state(app_state)
+    mode = str(app_state.config_manager.get("mode", "OFFLINE")).upper()
+
+    if "storage dikhao" in lower:
+        usage = sm.measure_usage(record_metric=True)
+        caps = sm.enforce_caps(usage)
+        cats = usage["by_category_human"]
+        reply = (
+            f"Boss, SHADOW storage: {usage['total_human']} / {usage['total_cap_human']} "
+            f"({usage['usage_percent']}%). "
+            f"DB: {cats['db']}, Logs: {cats['logs']}, Backups: {cats['backups']}, "
+            f"Skills: {cats['skills']}, Screenshots: {cats['screenshots']}, "
+            f"Temp: {cats['temp']}, Cache: {cats['cache']}, "
+            f"Ollama (read-only): {usage['ollama_cache_human']}."
+        )
+        if caps.get("warning_message"):
+            reply += f" {caps['warning_message']}"
+        return {
+            "ok": True,
+            "fast_path": True,
+            "provider": "storage-manager",
+            "mode": mode,
+            "storage": usage,
+            "reply": reply,
+        }
+
+    if "sab kuch clear karo" in lower:
+        return {
+            "ok": True,
+            "fast_path": True,
+            "provider": "storage-manager",
+            "mode": mode,
+            "open_storage_wipe_modal": True,
+            "reply": (
+                "Boss, sab kuch clear karne ke liye Settings mein exact 'CONFIRM WIPE' "
+                "type karke Level 3 confirm karo (ledger, active tasks, protected files aur skills safe rahenge)."
+            ),
+        }
+
+    if "purani chat clear karo" in lower:
+        res = sm.prune_old_conversations()
+        return {
+            "ok": True,
+            "fast_path": True,
+            "provider": "storage-manager",
+            "mode": mode,
+            "cleanup": res,
+            "reply": f"Boss, purani chat history prune ho gayi ({res['items_removed']} rows, {res['freed_bytes']} bytes freed; summaries/ledger safe).",
+        }
+
+    if "backups clear karo" in lower:
+        res = sm.prune_backups()
+        return {
+            "ok": True,
+            "fast_path": True,
+            "provider": "storage-manager",
+            "mode": mode,
+            "cleanup": res,
+            "reply": f"Boss, purane backups clear ho gaye (last 5 pre_promote + 3 autosave safe; {res['items_removed']} items removed).",
+        }
+
+    if "screenshots clear karo" in lower:
+        res = sm.clear_screenshots()
+        return {
+            "ok": True,
+            "fast_path": True,
+            "provider": "storage-manager",
+            "mode": mode,
+            "cleanup": res,
+            "reply": f"Boss, workspace/screenshots/ clear kar diya ({res['items_removed']} files, {res['freed_bytes']} bytes freed).",
+        }
+
+    if "cleanup karo" in lower:
+        res = sm.retention_jobs()
+        return {
+            "ok": True,
+            "fast_path": True,
+            "provider": "storage-manager",
+            "mode": mode,
+            "cleanup": res,
+            "reply": f"Boss, safe cleanup complete — {res['freed_human']} freed ({res['items_removed']} items). Ledger aur active tasks safe hain.",
+        }
+
+    return None
+
+
 def get_voice_engine_from_state(app_state: Any) -> VoiceEngine:
     """Lazily initialize and attach VoiceEngine on FastAPI app.state."""
     ve = getattr(app_state, "voice_engine", None)
@@ -192,6 +314,45 @@ def get_voice_engine_from_state(app_state: Any) -> VoiceEngine:
         ve = VoiceEngine(config_manager=getattr(app_state, "config_manager", None))
         app_state.voice_engine = ve
     return ve
+
+
+def handle_voice_control_fast_path(
+    arguments: dict[str, Any], app_state: Any
+) -> tuple[bool, str]:
+    """Handle fast-path voice status queries and mute/unmute toggles consistently."""
+    ve = get_voice_engine_from_state(app_state)
+    if arguments.get("action") == "status":
+        st = ve.get_status()
+        mic_ok = bool((st.get("microphone") or {}).get("available"))
+        voice_enabled = bool(st.get("enabled", True))
+        tts_eng = str(st.get("tts_active_engine", "sapi5")).upper()
+        if mic_ok and voice_enabled:
+            reply = (
+                f"Haan Boss, mic ready hai aur {tts_eng} voice output bhi on hai — "
+                "aap bol kar ya likh kar koi bhi kaam de sakte hain!"
+            )
+        elif mic_ok:
+            reply = (
+                "Haan Boss, mic ready hai (aapki aawaz sun sakta hoon), par abhi voice output mute hai — "
+                "'bol kar batao' likho agar voice chalu karni ho."
+            )
+        elif voice_enabled:
+            reply = (
+                f"Boss, abhi microphone detect nahi hua, lekin aap jo likhenge main turant samajh kar "
+                f"{tts_eng} voice se bol kar jawab de sakta hoon."
+            )
+        else:
+            reply = "Boss, abhi mic available nahi hai aur voice mute hai — aap likh kar koi bhi command de sakte hain."
+        return voice_enabled, reply
+
+    enabled = bool(arguments.get("enabled", True))
+    app_state.config_manager.update({"voice": {"enabled": enabled}})
+    if not enabled:
+        ve.cancel_tts()
+        reply = "Boss, voice mute kar di hai — ab sirf text mein reply karunga."
+    else:
+        reply = "Boss, voice mode on kar diya hai — ab har reply bol kar bhi bataunga."
+    return enabled, reply
 
 
 def _verify_health_chain(request: Request) -> bool:
@@ -313,11 +474,62 @@ def ai_status(request: Request) -> dict[str, Any]:
         if ollama_adapter is not None and hasattr(ollama_adapter, "manager")
         else {}
     )
+    db_path = getattr(request.app.state, "db_path", None)
+    latest_reviews: list[dict[str, Any]] = []
+    try:
+        with db_session(db_path) as conn:
+            latest = conn.execute(
+                "SELECT task_id, version FROM plan_reviews ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if latest is not None:
+                latest_reviews = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT id, task_id, version, check_num, status, reason, llm_cost, ts
+                        FROM plan_reviews
+                        WHERE task_id = ? AND version = ?
+                        ORDER BY check_num ASC
+                        """,
+                        (latest["task_id"], latest["version"]),
+                    ).fetchall()
+                ]
+    except Exception:
+        latest_reviews = []
+
+    passed_c = sum(1 for r in latest_reviews if r["status"] == "PASS")
+    warn_c = sum(1 for r in latest_reviews if r["status"] == "WARN")
+
     return {
         "mode": request.app.state.config_manager.get("mode", "OFFLINE"),
         "budgets": brain.budget.get_all_usage_today(),
         "switch_history": brain.switch_history[-20:],
         "ollama": ollama_snap,
+        "latest_plan_review": {
+            "summary": f"Plan Review: {passed_c}/10 · {warn_c} warnings" if latest_reviews else "Plan Review: 0/10 · 0 warnings",
+            "checks": latest_reviews,
+        },
+    }
+
+
+@router.get("/api/plan_reviews/{task_id}", dependencies=[Depends(verify_api_auth)])
+def get_plan_reviews(task_id: str, request: Request) -> dict[str, Any]:
+    """Return persisted Section 21 10-check review rows for a given task_id."""
+    db_path = getattr(request.app.state, "db_path", None)
+    rows = PlanReviewer.get_reviews_for_task(task_id, db_path=db_path)
+    latest_ver = max((int(r["version"]) for r in rows), default=0)
+    latest_rows = [r for r in rows if int(r["version"]) == latest_ver] if latest_ver else []
+    passed_c = sum(1 for r in latest_rows if r["status"] == "PASS")
+    warn_c = sum(1 for r in latest_rows if r["status"] == "WARN")
+    fail_c = sum(1 for r in latest_rows if r["status"] == "FAIL")
+    return {
+        "task_id": task_id,
+        "latest_version": latest_ver,
+        "summary": f"Plan Review: {passed_c}/10 · {warn_c} warnings",
+        "passed_count": passed_c,
+        "warn_count": warn_c,
+        "fail_count": fail_c,
+        "reviews": rows,
     }
 
 
@@ -862,6 +1074,148 @@ def _format_budget_summary(brain: ShadowBrain) -> tuple[dict[str, Any], str]:
     return {"budgets": usage}, reply
 
 
+_ACTION_INTENT_HINT_RE = re.compile(
+    r"\b(?:open|launch|start|run|close|quit|exit|stop|kholo|khol|band|chalao|"
+    r"file|folder|directory|desktop|downloads|documents|workspace|pdf|word|docx|"
+    r"excel|xlsx|ppt|pptx|screen|screenshot|dekh|capture|install|skill|cleanup|"
+    r"storage|backup|delete|remove|move|rename|copy|organize|plan|build|rebuild|"
+    r"search|google|youtube|gmail|whatsapp|tradingview|http|https|volume|mute|"
+    r"lock|budget|token|memory|clear|purge|rotate|key)\b",
+    re.IGNORECASE,
+)
+
+
+def _build_runtime_hint(brain: ShadowBrain, tm: TaskManager) -> str:
+    allowed_apps = ", ".join(sorted(tm.tools.pc._apps.keys()))
+    usage_snap = brain.budget.get_all_usage_today()
+    budget_text = ", ".join(
+        f"{p}: used {d['used']}/{d['cap']} (remaining {d['remaining']})"
+        for p, d in usage_snap.items()
+    )
+    return (
+        f"Runtime tool capabilities: allowlisted apps for open_app/close_app are [{allowed_apps}]. "
+        "Approved file roots are Desktop, Downloads, Documents, and workspace/. "
+        f"Today's SHADOW local token budgets: [{budget_text}] (external billing credit balance is not exposed by providers). "
+        "For code self-updates, explain that SHADOW uses command-only staged self-evolution via "
+        "'Shadow, khud ko rebuild karo' (never silent self-edits, requires Level 3 diff approval). "
+        "VOICE CAPABILITY: SHADOW has built-in TTS voice output (edge-tts Hindi/Hinglish + offline Windows SAPI5) "
+        "and STT voice input (Web Speech + Vosk). Never say you are text-only or cannot speak — HUD speaks replies "
+        "automatically whenever voice is enabled (user can toggle via 'sirf text karo' or 'bol kar batao'). "
+        "VOICE REPLY RULES: Replies are read aloud via TTS. Never include raw URLs (say 'YouTube' instead of "
+        "'https://www.youtube.com'), backslashes, full file paths, raw JSON, or markdown symbols (*, `, #). "
+        "Write short spoken sentences (under 15 words each) so first-sentence voice playback starts quickly. "
+        "LIVE CONVERSATION STYLE: For normal back-and-forth talk or casual questions, talk warmly and naturally "
+        "like a live human co-pilot in 1-3 crisp spoken sentences (address Boss naturally, avoid markdown bullets or "
+        "robotic templates unless reporting a multi-step build/automation task). "
+        "To open any website or web search, call open_url(url='https://...'). "
+        "When Boss asks what is visible on the screen, asks to read/check the screen, or says "
+        "'screen dekh kar batao' / 'dekh kar batao', IMMEDIATELY call analyze_screen_cloud(question=...) "
+        "(do not just ask permission in text or call capture_screen — analyze_screen_cloud automatically "
+        "triggers the Level 2 HUD confirmation modal)."
+    )
+
+
+async def stream_conversational_brain(
+    brain: ShadowBrain,
+    tm: TaskManager,
+    user_message: str,
+    history: list[dict[str, Any]],
+    mode: str,
+    on_sentence: Callable[[str], Awaitable[None]] | None = None,
+    target_monitor: int = 1,
+    blur_taskbar_notifications: bool = False,
+) -> tuple[BrainResult, list[dict[str, Any]], dict[str, Any] | None]:
+    """Stream tokens for conversational turns and emit sentences immediately for <600ms TTS start."""
+    if not _ACTION_INTENT_HINT_RE.search(user_message):
+        runtime_hint = _build_runtime_hint(brain, tm)
+        conv_history = [{"role": "system", "content": runtime_hint}, *history]
+        language = str(brain.config_manager.get("language", "hinglish"))
+        sys_prompt = build_system_prompt(language=language, mode=mode.upper())
+        messages = brain._serialize_context(conv_history, user_message, sys_prompt)
+
+        for provider_name in brain._candidate_chain(mode.upper()):
+            adapter = brain.adapters.get(provider_name)
+            if adapter is None:
+                continue
+            if provider_name in CLOUD_PROVIDERS:
+                try:
+                    if not await adapter.health_check():
+                        continue
+                    brain.budget.check_budget(provider_name)
+                except BudgetExceededError:
+                    continue
+
+            buf = SentenceStreamBuffer()
+            collected: list[str] = []
+            try:
+                async for chunk in adapter.chat_stream(messages=messages, tools=None, temperature=0.4):
+                    if not chunk:
+                        continue
+                    collected.append(chunk)
+                    for completed in buf.feed(chunk):
+                        if on_sentence is not None:
+                            await on_sentence(completed)
+                rem = buf.flush()
+                if rem and on_sentence is not None:
+                    await on_sentence(rem)
+                full_text = "".join(collected).strip()
+                if full_text:
+                    if provider_name in CLOUD_PROVIDERS:
+                        est_tokens = max(1, (len(user_message) + len(full_text)) // 4)
+                        brain.budget.record_usage(
+                            provider=provider_name,
+                            prompt_tokens=max(1, len(user_message) // 4),
+                            completion_tokens=max(1, len(full_text) // 4),
+                            total_tokens=est_tokens,
+                        )
+                    return (
+                        BrainResult(
+                            ok=True,
+                            provider=provider_name,
+                            model="stream",
+                            mode=mode.upper(),
+                            text=full_text,
+                            cached=False,
+                            context_snapshot=messages,
+                        ),
+                        [],
+                        None,
+                    )
+            except (ProviderError, Exception) as exc:
+                logger.warning("Conversational stream failed on %s (%s); falling back.", provider_name, exc)
+                if collected:
+                    # Partial output already streamed; break to avoid duplicate replay via full tool loop
+                    partial = "".join(collected).strip()
+                    if partial:
+                        return (
+                            BrainResult(
+                                ok=True,
+                                provider=provider_name,
+                                model="stream-partial",
+                                mode=mode.upper(),
+                                text=partial,
+                                cached=False,
+                            ),
+                            [],
+                            None,
+                        )
+
+    res, tools_used, pending_cloud = await _run_brain_with_tools(
+        brain=brain,
+        tm=tm,
+        user_message=user_message,
+        history=history,
+        mode=mode,
+        target_monitor=target_monitor,
+        blur_taskbar_notifications=blur_taskbar_notifications,
+    )
+    if on_sentence is not None and res.text:
+        sents = split_sentences(res.text) or [res.text.strip()]
+        for s in sents:
+            await on_sentence(s)
+    return res, tools_used, pending_cloud
+
+
 async def _run_brain_with_tools(
     brain: ShadowBrain,
     tm: TaskManager,
@@ -873,27 +1227,7 @@ async def _run_brain_with_tools(
     blur_taskbar_notifications: bool = False,
 ) -> tuple[BrainResult, list[dict[str, Any]], dict[str, Any] | None]:
     """Run ShadowBrain with 6-gate validated sequential tool execution."""
-    allowed_apps = ", ".join(sorted(tm.tools.pc._apps.keys()))
-    usage_snap = brain.budget.get_all_usage_today()
-    budget_text = ", ".join(
-        f"{p}: used {d['used']}/{d['cap']} (remaining {d['remaining']})"
-        for p, d in usage_snap.items()
-    )
-    runtime_hint = (
-        f"Runtime tool capabilities: allowlisted apps for open_app/close_app are [{allowed_apps}]. "
-        "Approved file roots are Desktop, Downloads, Documents, and workspace/. "
-        f"Today's SHADOW local token budgets: [{budget_text}] (external billing credit balance is not exposed by providers). "
-        "For code self-updates, explain that SHADOW uses command-only staged self-evolution via "
-        "'Shadow, khud ko rebuild karo' (never silent self-edits, requires Level 3 diff approval). "
-        "VOICE CAPABILITY: SHADOW has built-in TTS voice output (edge-tts Hindi/Hinglish + offline Windows SAPI5) "
-        "and STT voice input (Web Speech + Vosk). Never say you are text-only or cannot speak — HUD speaks replies "
-        "automatically whenever voice is enabled (user can toggle via 'sirf text karo' or 'bol kar batao'). "
-        "To open any website or web search, call open_url(url='https://...'). "
-        "When Boss asks what is visible on the screen, asks to read/check the screen, or says "
-        "'screen dekh kar batao' / 'dekh kar batao', IMMEDIATELY call analyze_screen_cloud(question=...) "
-        "(do not just ask permission in text or call capture_screen — analyze_screen_cloud automatically "
-        "triggers the Level 2 HUD confirmation modal)."
-    )
+    runtime_hint = _build_runtime_hint(brain, tm)
     loop_history: list[dict[str, Any]] = [{"role": "system", "content": runtime_hint}, *history]
     current_prompt = user_message
     tools_used: list[dict[str, Any]] = []
@@ -916,7 +1250,10 @@ async def _run_brain_with_tools(
             return result, tools_used, pending_cloud_upload
 
         round_envelopes: list[dict[str, Any]] = list(result.tool_errors)
-        for tc in result.validated_tool_calls:
+        early_cloud_result = False
+
+        async def _run_single_tc(tc: Any) -> dict[str, Any]:
+            nonlocal pending_cloud_upload, early_cloud_result
             if tc.tool_name == "analyze_screen_cloud":
                 if mode.upper() == "OFFLINE":
                     env = {
@@ -939,11 +1276,9 @@ async def _run_brain_with_tools(
                         provider="gemini",
                     )
                     pending_cloud_upload["question"] = question
-                    tools_used.append({"tool": "analyze_screen_cloud", "ok": True})
+                    early_cloud_result = True
                     result.text = pending_cloud_upload["prompt"]
-                    if all_notices:
-                        result.switch_notices = list(dict.fromkeys(all_notices))
-                    return result, tools_used, pending_cloud_upload
+                    env = {"tool": "analyze_screen_cloud", "ok": True, "result": pending_cloud_upload}
             else:
                 env = await tm.tools.execute_validated_pipeline(
                     tool_name=tc.tool_name,
@@ -953,6 +1288,50 @@ async def _run_brain_with_tools(
                 )
             tools_used.append({"tool": tc.tool_name, "ok": bool(env.get("ok"))})
             round_envelopes.append(env)
+            return env
+
+        if hasattr(brain, "execute_human_loop") and result.validated_tool_calls:
+            plan_steps = [
+                {
+                    "step_id": f"r{_round + 1}_s{idx + 1}",
+                    "title": f"{tc.tool_name}",
+                    "tc": tc,
+                }
+                for idx, tc in enumerate(result.validated_tool_calls)
+            ]
+
+            async def _step_exec(step: dict[str, Any]) -> dict[str, Any]:
+                return await _run_single_tc(step["tc"])
+
+            def _step_verify(_step: dict[str, Any], out: Any) -> bool:
+                return isinstance(out, dict) and out.get("ok") is True
+
+            loop_res = await brain.execute_human_loop(
+                plan_steps=plan_steps,
+                step_executor=_step_exec,
+                verify_fn=_step_verify,
+                max_silent_retries=0,
+            )
+            if early_cloud_result and pending_cloud_upload is not None:
+                if all_notices:
+                    result.switch_notices = list(dict.fromkeys(all_notices))
+                return result, tools_used, pending_cloud_upload
+            if not loop_res.ok and round_envelopes:
+                last_err = next(
+                    (e.get("error") for e in reversed(round_envelopes) if not e.get("ok")),
+                    None,
+                )
+                if last_err:
+                    result.text = result.text or f"Boss, step fail hua: {last_err}"
+        else:
+            for tc in result.validated_tool_calls:
+                env = await _run_single_tc(tc)
+                if early_cloud_result and pending_cloud_upload is not None:
+                    if all_notices:
+                        result.switch_notices = list(dict.fromkeys(all_notices))
+                    return result, tools_used, pending_cloud_upload
+                if not env.get("ok"):
+                    break
 
         loop_history.append({"role": "user", "content": current_prompt})
         called_names = ", ".join(tc.tool_name for tc in result.validated_tool_calls) or "tool"
@@ -985,6 +1364,36 @@ async def _run_brain_with_tools(
     if all_notices:
         last_result.switch_notices = list(dict.fromkeys(all_notices))
     return last_result, tools_used, pending_cloud_upload
+
+
+def get_memory_manager_from_state(app_state: Any) -> MemoryManager:
+    """Lazily initialize and attach MemoryManager on FastAPI app.state."""
+    mm = getattr(app_state, "memory_manager", None)
+    if mm is None:
+        mm = MemoryManager(db_path=getattr(app_state, "db_path", None))
+        app_state.memory_manager = mm
+    return mm
+
+
+def record_chat_exchange(app_state: Any, user_text: str, assistant_text: str) -> None:
+    """Persist a user/assistant exchange to MemoryManager safely."""
+    mm = get_memory_manager_from_state(app_state)
+    try:
+        mm.add_turn("default", "user", user_text)
+        if assistant_text:
+            mm.add_turn("default", "assistant", assistant_text)
+        mm.maybe_summarize("default")
+    except ValueError:
+        pass
+
+
+@router.get("/api/chat/history", dependencies=[Depends(verify_api_auth)])
+def get_chat_history(request: Request, limit: int = 16) -> dict[str, Any]:
+    """Return recent persisted conversation turns for HUD hydration."""
+    mm = get_memory_manager_from_state(request.app.state)
+    bounded = max(1, min(int(limit), 40))
+    turns = mm.get_turns("default", limit=bounded)
+    return {"ok": True, "turns": turns}
 
 
 @router.post("/api/chat", dependencies=[Depends(verify_api_auth)])
@@ -1046,6 +1455,10 @@ async def chat_endpoint(body: ChatPreviewRequest, request: Request) -> dict[str,
             ),
         }
 
+    storage_cmd = handle_storage_chat_command(text, request.app.state)
+    if storage_cmd is not None:
+        return storage_cmd
+
     fp_match = _get_fast_path(request).match(text)
     if fp_match is not None:
         if fp_match.tool_name == "shadow_lifecycle":
@@ -1063,14 +1476,9 @@ async def chat_endpoint(body: ChatPreviewRequest, request: Request) -> dict[str,
                 "reply": reply,
             }
         if fp_match.tool_name == "voice_control":
-            enabled = bool(fp_match.arguments.get("enabled", True))
-            request.app.state.config_manager.update({"voice": {"enabled": enabled}})
-            ve = get_voice_engine_from_state(request.app.state)
-            if not enabled:
-                ve.cancel_tts()
-                reply = "Boss, voice mute kar di hai — ab sirf text mein reply karunga."
-            else:
-                reply = "Boss, voice mode on kar diya hai — ab har reply bol kar bhi bataunga."
+            enabled, reply = handle_voice_control_fast_path(
+                fp_match.arguments, request.app.state
+            )
             return {
                 "ok": True,
                 "fast_path": True,
@@ -1138,7 +1546,7 @@ async def chat_endpoint(body: ChatPreviewRequest, request: Request) -> dict[str,
                 "reply": f"Boss, {fp_match.intent} failed: {exc}",
             }
 
-    mm = _get_memory_manager(request)
+    mm = get_memory_manager_from_state(request.app.state)
     history = mm.get_turns("default", limit=10)
     brain = _get_brain(request)
     tm = _get_task_manager(request)
@@ -1156,13 +1564,7 @@ async def chat_endpoint(body: ChatPreviewRequest, request: Request) -> dict[str,
         target_monitor=target_mon,
         blur_taskbar_notifications=blur_notif,
     )
-    try:
-        mm.add_turn("default", "user", text)
-        if result.text:
-            mm.add_turn("default", "assistant", result.text)
-        mm.maybe_summarize("default")
-    except ValueError:
-        pass
+    record_chat_exchange(request.app.state, text, result.text or "")
     return {
         "ok": result.ok,
         "fast_path": False,
@@ -1194,6 +1596,8 @@ def update_voice_settings(body: VoiceSettingsRequest, request: Request) -> dict[
         patch["online_tts_enabled"] = bool(body.online_tts_enabled)
     if body.wake_word_enabled is not None:
         patch["wake_word_enabled"] = bool(body.wake_word_enabled)
+    if body.continuous_mode is not None:
+        patch["continuous_mode"] = bool(body.continuous_mode)
     if body.rate is not None:
         patch["rate"] = round(max(0.5, min(2.0, float(body.rate))), 2)
     if body.pitch is not None:
@@ -1263,3 +1667,184 @@ def shutdown_server(request: Request) -> dict[str, Any]:
     if uvicorn_server is not None:
         uvicorn_server.should_exit = True
     return {"ok": True, "message": "SHADOW shutting down cleanly."}
+
+
+class SkillInstallRequest(BaseModel):
+    path: str
+    confirmed: bool = False
+    level3_approved: bool = False
+
+
+class SkillRunRequest(BaseModel):
+    inputs: dict[str, Any] = {}
+    confirmed: bool = False
+    task_id: str | None = None
+    task_type: str = "general"
+    timeout_seconds: int = 60
+
+
+class SkillToggleRequest(BaseModel):
+    enabled: bool = False
+    soft: bool = False
+
+
+class SkillUninstallRequest(BaseModel):
+    confirmed: bool = False
+    level3_approved: bool = False
+
+
+def _get_skill_manager(request: Request) -> SkillManager:
+    sm = getattr(request.app.state, "skill_manager", None)
+    if sm is None:
+        db_path = getattr(request.app.state, "db_path", None)
+        ledger = getattr(request.app.state, "security_ledger", None)
+        tm = getattr(request.app.state, "task_manager", None)
+
+        def _sync() -> None:
+            if tm is not None and hasattr(tm, "tools") and hasattr(tm.tools, "sync_skills_from_manager"):
+                tm.tools.sync_skills_from_manager(sm)
+
+        sm = SkillManager(db_path=db_path, ledger=ledger, on_registry_change=_sync)
+        request.app.state.skill_manager = sm
+        if tm is not None and hasattr(tm, "tools") and hasattr(tm.tools, "sync_skills_from_manager"):
+            tm.tools.sync_skills_from_manager(sm)
+    return sm
+
+
+@router.get("/api/skills", dependencies=[Depends(verify_api_auth)])
+def list_skills_endpoint(request: Request) -> dict[str, Any]:
+    """List installed skills with enable/level/usage metadata."""
+    sm = _get_skill_manager(request)
+    return {"ok": True, "skills": sm.list_skills()}
+
+
+@router.post("/api/skills/install", dependencies=[Depends(verify_api_auth)])
+def install_skill_endpoint(body: SkillInstallRequest, request: Request) -> dict[str, Any]:
+    """Install a skill after explicit Level 3 confirmation, schema, license, package, and smoke checks."""
+    sm = _get_skill_manager(request)
+    try:
+        return sm.install_skill(
+            body.path,
+            confirmed=body.confirmed,
+            level3_approved=body.level3_approved,
+        )
+    except SkillPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except SkillValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/skills/{name}/run", dependencies=[Depends(verify_api_auth)])
+async def run_skill_endpoint(name: str, body: SkillRunRequest, request: Request) -> dict[str, Any]:
+    """Execute an installed skill in isolated subprocess (Level 2/3 confirmation enforced)."""
+    sm = _get_skill_manager(request)
+    try:
+        return await sm.execute_skill(
+            name,
+            body.inputs,
+            task_id=body.task_id,
+            task_type=body.task_type,
+            confirmed=body.confirmed,
+            timeout_seconds=body.timeout_seconds,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SkillPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except SkillValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/skills/{name}/disable", dependencies=[Depends(verify_api_auth)])
+def disable_skill_endpoint(name: str, body: SkillToggleRequest, request: Request) -> dict[str, Any]:
+    """Enable, hard-disable, or soft-disable an installed skill."""
+    sm = _get_skill_manager(request)
+    try:
+        if body.soft:
+            return sm.soft_disable_skill(name)
+        if body.enabled:
+            return sm.enable_skill(name)
+        return sm.disable_skill(name)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/api/skills/{name}/uninstall", dependencies=[Depends(verify_api_auth)])
+def uninstall_skill_endpoint(name: str, body: SkillUninstallRequest, request: Request) -> dict[str, Any]:
+    """Uninstall a skill after explicit Level 3 confirmation."""
+    sm = _get_skill_manager(request)
+    try:
+        return sm.uninstall_skill(
+            name,
+            confirmed=body.confirmed,
+            level3_approved=body.level3_approved,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SkillPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/api/storage", dependencies=[Depends(verify_api_auth)])
+def get_storage_endpoint(request: Request) -> dict[str, Any]:
+    """Measure live storage by category, check caps, and return recent cleanup history."""
+    sm = get_storage_manager_from_state(request.app.state)
+    usage = sm.measure_usage(record_metric=True)
+    caps = sm.enforce_caps(usage)
+    recent_cleanups: list[dict[str, Any]] = []
+    try:
+        with db_session(sm.db_path) as conn:
+            recent_cleanups = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT ran_at, job_name, freed_bytes, items_removed "
+                    "FROM cleanup_log ORDER BY id DESC LIMIT 10"
+                ).fetchall()
+            ]
+    except Exception:
+        pass
+    return {"ok": True, "usage": usage, "caps": caps, "recent_cleanups": recent_cleanups}
+
+
+@router.post("/api/cleanup", dependencies=[Depends(verify_api_auth)])
+def run_cleanup_endpoint(body: CleanupRequest, request: Request) -> dict[str, Any]:
+    """Run safe automatic or targeted cleanup without removing ledger/active tasks/protected files."""
+    sm = get_storage_manager_from_state(request.app.state)
+    target = str(body.target or "all").strip().lower()
+    if target == "all":
+        res = sm.retention_jobs()
+    elif target == "conversations":
+        res = sm.prune_old_conversations()
+    elif target == "backups":
+        res = sm.prune_backups()
+    elif target == "screenshots":
+        res = sm.clear_screenshots()
+    elif target == "tmp":
+        res = sm.prune_workspace_tmp()
+    elif target == "cache":
+        res = sm.prune_response_cache()
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported cleanup target: {body.target!r}")
+    usage = sm.measure_usage(record_metric=True)
+    return {"ok": True, "result": res, "usage": usage}
+
+
+@router.post("/api/cleanup/wipe", dependencies=[Depends(verify_api_auth)])
+def run_level3_wipe_endpoint(body: CleanupWipeRequest, request: Request) -> dict[str, Any]:
+    """Level 3 full wipe requiring exact typed 'CONFIRM WIPE' and unlocked ledger."""
+    ledger: SecurityLedger | None = getattr(request.app.state, "security_ledger", None)
+    if ledger is not None:
+        v = ledger.verify_chain_and_files(log_on_tamper=False)
+        if not v.get("ok") or ledger.tamper_locked:
+            raise HTTPException(
+                status_code=423,
+                detail=v.get("alert") or "Boss, tampering detect hui hai — Level 3 wipe locked hai.",
+            )
+    if not body.level3_approved:
+        raise HTTPException(status_code=403, detail="Level 3 approval required for full wipe.")
+    sm = get_storage_manager_from_state(request.app.state)
+    try:
+        res = sm.wipe_non_protected(body.confirmation)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"ok": True, "result": res, "usage": sm.measure_usage(record_metric=True)}

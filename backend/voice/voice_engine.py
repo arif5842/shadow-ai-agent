@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import inspect
 import json
 import os
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from backend.recovery.logger import get_logger, redact_secrets
+from backend.voice.text_normalizer import normalize_for_tts
 from config.config_manager import SHADOW_ROOT
 
 logger = get_logger("shadow.voice")
@@ -85,11 +87,8 @@ def apply_hinglish_dict(text: str, mapping: dict[str, str] | None = None) -> str
 
 
 def sanitize_for_tts(text: str) -> str:
-    """Redact secrets before any speech synthesis and strip markdown punctuation."""
-    clean = redact_secrets(str(text or ""))
-    clean = _MARKDOWN_STRIP_RE.sub(" ", clean)
-    clean = re.sub(r"\s+", " ", clean).strip()
-    return clean
+    """Redact secrets and normalize URLs, paths, symbols, and units before TTS."""
+    return normalize_for_tts(str(text or ""))
 
 
 def split_sentences(text: str) -> list[str]:
@@ -164,6 +163,7 @@ class VoiceSettings:
     enabled: bool = True
     online_tts_enabled: bool = True
     wake_word_enabled: bool = False
+    continuous_mode: bool = False
     rate: float = 1.0
     pitch: float = 1.0
     volume: float = 1.0
@@ -199,6 +199,9 @@ class VoiceEngine:
         self._tts_lock = threading.Lock()
         self._tts_generation: int = 0
         self._active_sapi_voice: Any = None
+        self._cached_sapi5_voices: list[dict[str, str]] | None = None
+        self._sapi_executor: ThreadPoolExecutor | None = None
+        self._sapi_thread_local = threading.local()
         self._vosk_models: dict[str, Any] = {}
 
     def get_settings(self) -> VoiceSettings:
@@ -213,6 +216,7 @@ class VoiceEngine:
             enabled=bool(raw.get("enabled", True)),
             online_tts_enabled=bool(raw.get("online_tts_enabled", True)),
             wake_word_enabled=bool(raw.get("wake_word_enabled", False)),
+            continuous_mode=bool(raw.get("continuous_mode", False)),
             rate=max(0.5, min(2.0, rate)),
             pitch=max(0.5, min(2.0, pitch)),
             volume=max(0.0, min(1.0, volume)),
@@ -269,9 +273,11 @@ class VoiceEngine:
         return found
 
     def detect_sapi5_voices(self) -> list[dict[str, str]]:
-        """Inspect installed Windows SAPI5 voices (Hindi / English availability)."""
+        """Inspect installed Windows SAPI5 voices (cached once per VoiceEngine)."""
         if self._sapi5_voices_fn is not None:
             return self._sapi5_voices_fn()
+        if self._cached_sapi5_voices is not None:
+            return list(self._cached_sapi5_voices)
         if sys.platform != "win32":
             return []
         voices: list[dict[str, str]] = []
@@ -291,7 +297,8 @@ class VoiceEngine:
                 comtypes.CoUninitialize()
         except Exception as exc:
             logger.warning("SAPI5 voice enumeration unavailable: %s", exc)
-        return voices
+        self._cached_sapi5_voices = voices
+        return list(voices)
 
     def check_microphone(self) -> dict[str, Any]:
         """Check whether at least one audio input device is usable without PyAudio."""
@@ -325,6 +332,7 @@ class VoiceEngine:
             "enabled": settings.enabled,
             "online_tts_enabled": settings.online_tts_enabled,
             "wake_word_enabled": settings.wake_word_enabled,
+            "continuous_mode": settings.continuous_mode,
             "rate": settings.rate,
             "pitch": settings.pitch,
             "volume": settings.volume,
@@ -404,13 +412,18 @@ class VoiceEngine:
             raise RuntimeError("edge-tts returned empty audio stream.")
         return audio
 
+    def _get_sapi_executor(self) -> ThreadPoolExecutor:
+        if self._sapi_executor is None:
+            self._sapi_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shadow-sapi5")
+        return self._sapi_executor
+
     def _default_sapi5_wav(
         self,
         text: str,
         settings: VoiceSettings,
         has_hindi_voice: bool,
     ) -> bytes:
-        """Synthesize offline Windows SAPI5 WAV bytes using comtypes (pyttsx3-compatible rate)."""
+        """Synthesize offline Windows SAPI5 WAV bytes reusing a single-thread COM STA SAPI.SpVoice."""
         if sys.platform != "win32":
             raise RuntimeError("SAPI5 is only available on Windows.")
         import comtypes
@@ -420,23 +433,27 @@ class VoiceEngine:
         os.close(fd)
         tmp_path = Path(tmp_name)
         try:
-            comtypes.CoInitialize()
+            if not getattr(self._sapi_thread_local, "com_init", False):
+                comtypes.CoInitialize()
+                self._sapi_thread_local.com_init = True
+                self._sapi_thread_local.sp_voice = comtypes.client.CreateObject("SAPI.SpVoice")
+                self._sapi_thread_local.sp_stream = comtypes.client.CreateObject("SAPI.SpFileStream")
+            sp = self._sapi_thread_local.sp_voice
+            stream = self._sapi_thread_local.sp_stream
+            with self._tts_lock:
+                self._active_sapi_voice = sp
             try:
-                sp = comtypes.client.CreateObject("SAPI.SpVoice")
-                with self._tts_lock:
-                    self._active_sapi_voice = sp
-                voices = sp.GetVoices()
-                if has_hindi_voice:
-                    for token in voices:
+                if has_hindi_voice and not getattr(self._sapi_thread_local, "hindi_selected", False):
+                    for token in sp.GetVoices():
                         desc = str(token.GetDescription() or "").lower()
                         if "hindi" in desc or "kalpana" in desc or "hemant" in desc:
                             sp.Voice = token
+                            self._sapi_thread_local.hindi_selected = True
                             break
                 # SAPI5 Rate range: -10..+10; Volume range: 0..100
                 sp.Rate = max(-10, min(10, int(round((settings.rate - 1.0) * 6))))
                 sp.Volume = max(0, min(100, int(round(settings.volume * 100))))
 
-                stream = comtypes.client.CreateObject("SAPI.SpFileStream")
                 # SSFMCreateForWrite = 3
                 stream.Open(str(tmp_path), 3, False)
                 try:
@@ -447,7 +464,6 @@ class VoiceEngine:
             finally:
                 with self._tts_lock:
                     self._active_sapi_voice = None
-                comtypes.CoUninitialize()
             return tmp_path.read_bytes()
         finally:
             try:
@@ -545,7 +561,10 @@ class VoiceEngine:
                         self.circuit_notice_sent = True
                         notice = EDGE_FAILURE_NOTICE
 
-        sapi_voices = self.detect_sapi5_voices()
+        if self._cached_sapi5_voices is None and self._sapi5_voices_fn is None:
+            sapi_voices = await asyncio.to_thread(self.detect_sapi5_voices)
+        else:
+            sapi_voices = self.detect_sapi5_voices()
         has_hindi = any(v.get("language") == "hindi" for v in sapi_voices)
         sapi_text = apply_hinglish_dict(sanitized, self._hinglish_dict) if has_hindi else sanitized
 
@@ -555,8 +574,13 @@ class VoiceEngine:
                     self._sapi5_synth_fn, sapi_text, settings, has_hindi
                 )
             else:
-                wav_bytes = await asyncio.to_thread(
-                    self._default_sapi5_wav, sapi_text, settings, has_hindi
+                loop = asyncio.get_running_loop()
+                wav_bytes = await loop.run_in_executor(
+                    self._get_sapi_executor(),
+                    self._default_sapi5_wav,
+                    sapi_text,
+                    settings,
+                    has_hindi,
                 )
             if target_gen != self._tts_generation:
                 return TTSAudioChunk(
@@ -659,6 +683,8 @@ class VoiceEngine:
 
         duration = max(1.0, min(8.0, float(duration_seconds)))
         try:
+            import time as _time
+            import numpy as np
             import sounddevice as sd
             from vosk import KaldiRecognizer
 
@@ -666,19 +692,49 @@ class VoiceEngine:
             rec = KaldiRecognizer(model, sample_rate)
             rec.SetWords(False)
 
-            frames_total = int(duration * sample_rate)
-            recording = sd.rec(
-                frames_total,
-                samplerate=sample_rate,
-                channels=1,
-                dtype="int16",
-            )
-            sd.wait()
+            block_frames = int(sample_rate * 0.1)  # 100 ms chunks for responsive VAD
+            max_chunks = max(10, int(duration / 0.1))
+            speech_started = False
+            silent_chunks = 0
+            silence_limit_chunks = 9  # ~0.9s trailing silence ends utterance immediately
 
-            raw_bytes = recording.tobytes()
-            step = 4000
-            for idx in range(0, len(raw_bytes), step):
-                rec.AcceptWaveform(raw_bytes[idx : idx + step])
+            if hasattr(sd, "RawInputStream"):
+                with sd.RawInputStream(
+                    samplerate=sample_rate,
+                    blocksize=block_frames,
+                    channels=1,
+                    dtype="int16",
+                ) as stream:
+                    for _ in range(max_chunks):
+                        data, _overflowed = stream.read(block_frames)
+                        chunk_bytes = bytes(data)
+                        if not chunk_bytes:
+                            continue
+                        samples = np.frombuffer(chunk_bytes, dtype=np.int16)
+                        rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) if samples.size else 0.0
+                        rec.AcceptWaveform(chunk_bytes)
+                        partial = json.loads(rec.PartialResult() or "{}").get("partial", "").strip()
+                        if partial or rms > 380.0:
+                            speech_started = True
+                            silent_chunks = 0
+                        elif speech_started:
+                            silent_chunks += 1
+                            if silent_chunks >= silence_limit_chunks:
+                                break
+            else:
+                frames_total = int(duration * sample_rate)
+                recording = sd.rec(
+                    frames_total,
+                    samplerate=sample_rate,
+                    channels=1,
+                    dtype="int16",
+                )
+                sd.wait()
+                raw_bytes = recording.tobytes()
+                step = 4000
+                for idx in range(0, len(raw_bytes), step):
+                    rec.AcceptWaveform(raw_bytes[idx : idx + step])
+
             final_json = json.loads(rec.FinalResult() or "{}")
             transcript = str(final_json.get("text", "")).strip()
             return {

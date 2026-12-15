@@ -324,9 +324,81 @@ class GeminiAdapter(ProviderAdapter):
         temperature: float = 0.4,
         model: str | None = None,
     ) -> AsyncIterator[str]:
-        resp = await self.chat(messages, tools=tools, temperature=temperature, model=model)
-        if resp.text:
-            yield resp.text
+        """True incremental token streaming via google-genai generate_content_stream."""
+        from google.genai import types
+
+        target_model = model or self.primary_model
+        client = self._build_client()
+        sys_instruction, contents = self._convert_messages(messages)
+        gem_tools = self._convert_tools(tools)
+        cfg = types.GenerateContentConfig(
+            temperature=temperature,
+            system_instruction=sys_instruction,
+            tools=gem_tools,
+        )
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        cancelled = False
+
+        def _producer(model_id: str) -> None:
+            emitted = False
+            try:
+                for chunk in client.models.generate_content_stream(
+                    model=model_id,
+                    contents=contents,
+                    config=cfg,
+                ):
+                    if cancelled:
+                        break
+                    txt = getattr(chunk, "text", None)
+                    if txt:
+                        emitted = True
+                        loop.call_soon_threadsafe(queue.put_nowait, ("chunk", str(txt)))
+                loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+            except Exception as exc:
+                err = self._classify_sdk_exception(exc)
+                if (
+                    not emitted
+                    and err.kind in ("quota", "server", "unavailable")
+                    and model_id == self.primary_model
+                    and self.fallback_model
+                ):
+                    logger.info("Stream trying Gemini fallback model %s", self.fallback_model)
+                    try:
+                        for chunk in client.models.generate_content_stream(
+                            model=self.fallback_model,
+                            contents=contents,
+                            config=cfg,
+                        ):
+                            if cancelled:
+                                break
+                            txt = getattr(chunk, "text", None)
+                            if txt:
+                                loop.call_soon_threadsafe(queue.put_nowait, ("chunk", str(txt)))
+                        loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+                        return
+                    except Exception as fb_exc:
+                        err = self._classify_sdk_exception(fb_exc)
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", err))
+
+        worker = asyncio.create_task(asyncio.to_thread(_producer, target_model))
+        try:
+            while True:
+                kind, val = await asyncio.wait_for(queue.get(), timeout=self.timeout_s)
+                if kind == "chunk":
+                    yield str(val)
+                elif kind == "done":
+                    break
+                elif kind == "error":
+                    raise val
+        except asyncio.TimeoutError as exc:
+            cancelled = True
+            raise ProviderError(self.name, "timeout", "Gemini stream timed out.", None, True) from exc
+        finally:
+            cancelled = True
+            if not worker.done():
+                worker.cancel()
 
 
 class OpenAICompatHttpxAdapter(ProviderAdapter):

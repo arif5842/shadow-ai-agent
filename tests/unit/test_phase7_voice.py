@@ -8,7 +8,15 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from backend.api.routes import stream_conversational_brain
+from backend.ai.brain import ShadowBrain
+from backend.ai.budget import BudgetManager
+from backend.automation.pc_controller import PCController
 from backend.memory.database import init_db
+from backend.orchestrator.task_manager import TaskManager
+from backend.orchestrator.task_state_manager import TaskStateManager
+from backend.orchestrator.tool_registry import ToolRegistry
+from backend.voice.text_normalizer import normalize_for_tts
 from backend.voice.voice_engine import (
     EDGE_FAILURE_NOTICE,
     MIC_UNAVAILABLE_NOTICE,
@@ -265,3 +273,109 @@ def test_voice_api_routes_status_settings_tts_and_barge_in(tmp_path: Path) -> No
         assert stt.status_code == 200
         assert stt.json()["ok"] is False
         assert stt.json()["notice"] == VOSK_MODEL_MISSING_NOTICE
+
+        for phrase in (
+            "क्या तुम्हें मेरी आवाज आ रही है",
+            "kya tumhe meri aawaz aa rahi hai?",
+            "Can you hear me?",
+        ):
+            chat_res = client.post(
+                "/api/chat",
+                headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"},
+                json={"message": phrase},
+            )
+            assert chat_res.status_code == 200
+            payload = chat_res.json()
+            assert payload["fast_path"] is True
+            assert payload["intent"] == "voice_status"
+            assert "text-only mode mein hoon" not in payload["reply"].lower()
+            assert "mic" in payload["reply"].lower()
+
+        cont_upd = client.post(
+            "/api/voice/settings",
+            headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"},
+            json={"continuous_mode": True},
+        )
+        assert cont_upd.status_code == 200
+        assert cont_upd.json()["continuous_mode"] is True
+
+
+def test_tts_text_normalizer_urls_paths_units_and_engine_wiring(tmp_path: Path) -> None:
+    raw_yt = "Boss, https://www.youtube.com/ browser mein khol diya."
+    norm_yt = normalize_for_tts(raw_yt)
+    assert norm_yt == "Boss, YouTube browser mein khol diya."
+
+    raw_misc = r"CPU 87.5% & C:\Users\arife\Downloads\report.pdf at http://127.0.0.1:8765"
+    norm_misc = normalize_for_tts(raw_misc)
+    assert "87.5 percent" in norm_misc
+    assert "report.pdf file" in norm_misc
+    assert "localhost port 8765" in norm_misc
+    assert "https://" not in norm_misc
+    assert "\\" not in norm_misc
+
+    captured_sapi: list[str] = []
+    ve = VoiceEngine(
+        config_manager=None,
+        models_dir=tmp_path / "models",
+        sapi5_synth_fn=lambda txt, _s, _hi: (captured_sapi.append(txt), b"RIFF")[1],
+        sapi5_voices_fn=lambda: [{"id": "eng", "name": "Microsoft David", "language": "english"}],
+    )
+    ve.session_sapi5_only = True
+    chunk = asyncio.run(ve.synthesize_sentence(raw_yt))
+    assert chunk.ok is True
+    assert captured_sapi == ["Boss, YouTube browser mein khol diya."]
+
+
+def test_conversational_stream_dispatches_first_sentence_early(tmp_path: Path) -> None:
+    db_path = tmp_path / "stream.db"
+    init_db(db_path)
+    cm = _fake_config(tmp_path, mode="ONLINE", lang="hinglish")
+    budget = BudgetManager(db_path=db_path, caps=cm.get("ai.budgets", {}))
+
+    class _FakeStreamAdapter:
+        name = "gemini"
+
+        def supports_tools(self) -> bool:
+            return True
+
+        async def health_check(self) -> bool:
+            return True
+
+        async def chat_stream(self, **_kwargs):
+            for tok in ("Boss, ", "pehla ", "sentence ", "taiyaar ", "hai. ", "Ab ", "dusra ", "chal ", "raha ", "hai!"):
+                await asyncio.sleep(0.01)
+                yield tok
+
+    brain = ShadowBrain(
+        config_manager=cm,
+        budget_manager=budget,
+        adapters={"gemini": _FakeStreamAdapter()},
+    )
+    tm = TaskManager(
+        state_manager=TaskStateManager(db_path=db_path),
+        tool_registry=ToolRegistry(pc_controller=PCController()),
+        brain=brain,
+    )
+
+    emitted: list[str] = []
+
+    async def _run() -> None:
+        async def _on_sent(s: str) -> None:
+            emitted.append(s)
+
+        res, tools, _ = await stream_conversational_brain(
+            brain=brain,
+            tm=tm,
+            user_message="Aaj ka haal batao",
+            history=[],
+            mode="ONLINE",
+            on_sentence=_on_sent,
+        )
+        assert res.ok is True
+        assert tools == []
+        assert emitted == [
+            "Boss, pehla sentence taiyaar hai.",
+            "Ab dusra chal raha hai!",
+        ]
+
+    asyncio.run(_run())

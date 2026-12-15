@@ -184,6 +184,22 @@ class FastPathMatcher:
         ):
             return _done("voice_on", "voice_control", {"enabled": True})
 
+        # 3d. Voice / mic hearing & speaking capability check
+        cleaned_q = lower.rstrip("?।!.").strip()
+        if re.fullmatch(
+            r"(?:(?:kya\s+)?(?:tumhe|tumko|aapko|tujhe)?\s*meri\s+(?:aawaz|awaz|awaaz|voice)\s+"
+            r"(?:aa\s+rahi\s+hai|sunai\s+de\s+rahi\s+hai|sun\s+sakte\s+ho|mil\s+rahi\s+hai)"
+            r"|(?:kya\s+)?(?:tum|aap)\s+(?:meri\s+)?(?:aawaz|awaz|awaaz|voice|mujhe)\s+"
+            r"(?:sun\s+sakte\s+ho|sun\s+rahe\s+ho|bol\s+sakte\s+ho)"
+            r"|क्या\s+(?:तुम्हें|तुमको|आपको)\s+(?:मेरी\s+)?(?:आवाज|आवाज़)\s+(?:आ\s+रही\s+है|सुनाई\s+दे\s+रही\s+है)"
+            r"|क्या\s+तुम\s+(?:सुन|बोल)\s+सकते\s+हो"
+            r"|मेरी\s+(?:आवाज|आवाज़)\s+आ\s+रही\s+है"
+            r"|(?:can|do)\s+you\s+(?:hear\s+me|speak|listen)"
+            r"|(?:are\s+you\s+listening|(?:voice|mic)\s+(?:check|status|test)))",
+            cleaned_q,
+        ):
+            return _done("voice_status", "voice_control", {"action": "status"})
+
         # 4. Volume up / down / mute
         if re.fullmatch(
             r"(?:volume\s+up|increase\s+volume|awaaz\s+badhao|volume\s+badhao|louder)",

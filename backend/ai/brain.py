@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
@@ -36,6 +37,17 @@ logger = get_logger("shadow.brain")
 
 CLOUD_PROVIDERS = ("gemini", "nvidia", "groq")
 SleepFn = Callable[[float], Awaitable[None]]
+StepCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
+
+PLAN_STEP_START = "PLAN_STEP_START"
+PLAN_STEP_VERIFIED = "PLAN_STEP_VERIFIED"
+PLAN_STEP_FAILED = "PLAN_STEP_FAILED"
+MAX_SILENT_RETRIES = 2
+
+_COMPLETION_CLAIM_RE = re.compile(
+    r"\b(done|completed|finished|fixed|ho\s+gaya|complete\s+ho\s+gaya)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -52,6 +64,23 @@ class BrainResult:
     validated_tool_calls: list[ParsedToolCall] = field(default_factory=list)
     tool_errors: list[dict[str, Any]] = field(default_factory=list)
     context_snapshot: list[dict[str, Any]] = field(default_factory=list)
+    plan_steps: list[str] = field(default_factory=list)
+
+
+@dataclass
+class HumanLoopResult:
+    """Result of Section 20 sequential THINK->PLAN->ACT->OBSERVE->VERIFY->REPORT execution."""
+
+    ok: bool
+    status: str
+    plan: list[str]
+    plan_emitted_before_act: bool
+    steps: list[dict[str, Any]]
+    events: list[dict[str, Any]]
+    retries_used: int
+    stopped_on_step: str | None
+    self_check: dict[str, Any]
+    report_text: str
 
 
 class ShadowBrain:
@@ -64,6 +93,7 @@ class ShadowBrain:
         adapters: dict[str, ProviderAdapter] | None = None,
         sleep_fn: SleepFn | None = None,
         rng: random.Random | None = None,
+        step_callback: StepCallback | None = None,
     ) -> None:
         self.config_manager = config_manager or ConfigManager()
         caps = self.config_manager.get("ai.budgets", {})
@@ -103,6 +133,313 @@ class ShadowBrain:
         self._auth_failures: dict[str, int] = {}
         self._session_skipped: set[str] = set()
         self.switch_history: list[dict[str, str]] = []
+        self._step_callback: StepCallback | None = step_callback
+
+    def set_step_callback(self, callback: StepCallback | None) -> None:
+        """Attach or clear the WebSocket step-event callback."""
+        self._step_callback = callback
+
+    async def emit_step_event(
+        self,
+        event_type: str,
+        step_index: int,
+        step_id: str,
+        title: str,
+        status: str,
+        detail: str = "",
+        plan: list[str] | None = None,
+        step_callback: StepCallback | None = None,
+    ) -> dict[str, Any]:
+        """Emit PLAN_STEP_START / PLAN_STEP_VERIFIED / PLAN_STEP_FAILED event payload."""
+        payload: dict[str, Any] = {
+            "type": event_type,
+            "event": event_type,
+            "step_index": step_index,
+            "step_id": step_id,
+            "title": title,
+            "status": status,
+            "detail": detail,
+        }
+        if plan is not None:
+            payload["plan"] = list(plan)
+
+        cb = step_callback or self._step_callback
+        if cb is not None:
+            try:
+                maybe_coro = cb(payload)
+                if asyncio.iscoroutine(maybe_coro) or hasattr(maybe_coro, "__await__"):
+                    await maybe_coro
+            except Exception as exc:
+                logger.warning("Step callback delivery error for %s: %s", event_type, exc)
+        return payload
+
+    @staticmethod
+    def extract_plan_steps(
+        response_text: str,
+        tool_calls: list[ParsedToolCall] | None = None,
+    ) -> list[str]:
+        """Extract numbered plan lines from text, or derive ordered tool step titles."""
+        steps: list[str] = []
+        for match in re.finditer(r"(?:^|\s)(\d+)\)\s*([^\n]+)", response_text or ""):
+            item = match.group(2).strip()
+            if item:
+                steps.append(item)
+        if not steps and tool_calls:
+            for tc in tool_calls:
+                steps.append(f"Run {tc.tool_name}")
+        return steps
+
+    @staticmethod
+    def self_check_report(
+        claimed_reply: str,
+        step_records: list[dict[str, Any]] | dict[str, str],
+    ) -> dict[str, Any]:
+        """Block reporting 'done'/'completed'/'fixed' if any required plan step is unverified."""
+        if isinstance(step_records, dict):
+            unverified = [
+                sid for sid, st in step_records.items() if str(st).upper() != "VERIFIED"
+            ]
+        else:
+            unverified = [
+                str(s.get("step_id", idx + 1))
+                for idx, s in enumerate(step_records)
+                if str(s.get("status", "PENDING")).upper() != "VERIFIED"
+            ]
+
+        claims_done = bool(_COMPLETION_CLAIM_RE.search(claimed_reply or ""))
+        if unverified and claims_done:
+            reason = (
+                "Self-check blocked 'done' claim because unverified steps remain: "
+                + ", ".join(unverified)
+            )
+            return {
+                "ok": False,
+                "blocked": True,
+                "unverified_steps": unverified,
+                "reason": reason,
+                "safe_reply": (
+                    f"Status: Partial\n"
+                    f"Boss, task abhi complete nahi maana ja sakta kyunki steps "
+                    f"[{', '.join(unverified)}] VERIFIED nahi hain."
+                ),
+            }
+        return {
+            "ok": True,
+            "blocked": False,
+            "unverified_steps": unverified,
+            "reason": "",
+            "safe_reply": claimed_reply,
+        }
+
+    async def execute_human_loop(
+        self,
+        plan_steps: list[dict[str, Any]],
+        step_executor: Callable[[dict[str, Any]], Awaitable[Any] | Any],
+        verify_fn: Callable[[dict[str, Any], Any], Awaitable[bool] | bool] | None = None,
+        plan_emitter: Callable[[list[str]], Awaitable[None] | None] | None = None,
+        step_callback: StepCallback | None = None,
+        state_manager: Any = None,
+        task_id: str | None = None,
+        max_silent_retries: int = MAX_SILENT_RETRIES,
+    ) -> HumanLoopResult:
+        """Run Section 20 sequential THINK->PLAN->ACT->OBSERVE->VERIFY->REPORT execution."""
+        if not plan_steps:
+            report = (
+                "Status: Blocked\n"
+                "What I did: None\n"
+                "Result: Plan empty hai — koi step execute nahi kiya.\n"
+                "Next: Boss, clear step plan confirm karein."
+            )
+            self_check = self.self_check_report(report, [{"step_id": "plan", "status": "PENDING"}])
+            return HumanLoopResult(
+                ok=False,
+                status="Blocked",
+                plan=[],
+                plan_emitted_before_act=False,
+                steps=[],
+                events=[],
+                retries_used=0,
+                stopped_on_step=None,
+                self_check=self_check,
+                report_text=self_check["safe_reply"],
+            )
+
+        effective_retries = min(max(0, int(max_silent_retries)), MAX_SILENT_RETRIES)
+        plan_titles = [
+            str(s.get("title") or s.get("step_id") or f"Step {i + 1}")
+            for i, s in enumerate(plan_steps)
+        ]
+
+        # Stage 2 (PLAN): Emit full numbered plan BEFORE the first tool call.
+        if plan_emitter is not None:
+            emitted = plan_emitter(list(plan_titles))
+            if asyncio.iscoroutine(emitted) or hasattr(emitted, "__await__"):
+                await emitted
+
+        events: list[dict[str, Any]] = []
+        step_results: list[dict[str, Any]] = [
+            {
+                "step_id": str(s.get("step_id") or f"step_{idx + 1}"),
+                "title": str(s.get("title") or f"Step {idx + 1}"),
+                "status": "PENDING",
+                "attempts": 0,
+                "error": None,
+            }
+            for idx, s in enumerate(plan_steps)
+        ]
+        total_retries = 0
+        stopped_on_step: str | None = None
+
+        for idx, raw_step in enumerate(plan_steps):
+            step_id = step_results[idx]["step_id"]
+            title = step_results[idx]["title"]
+            idem_key = str(raw_step.get("idempotency_key") or f"{task_id or 'loop'}:{step_id}")
+
+            if state_manager is not None and task_id:
+                state_manager.set_step_status(
+                    task_id, step_id, "ATTEMPTED", idempotency_key=idem_key
+                )
+
+            start_ev = await self.emit_step_event(
+                PLAN_STEP_START,
+                step_index=idx + 1,
+                step_id=step_id,
+                title=title,
+                status="ATTEMPTED",
+                detail=f"Step {idx + 1} shuru: {title}",
+                plan=plan_titles if idx == 0 else None,
+                step_callback=step_callback,
+            )
+            events.append(start_ev)
+            step_results[idx]["status"] = "ATTEMPTED"
+
+            verified = False
+            last_error = ""
+            last_outcome: Any = None
+            action_completed = False
+            attempts_allowed = 1 + effective_retries  # 1 initial + max 2 silent retries
+
+            for attempt_idx in range(attempts_allowed):
+                step_results[idx]["attempts"] = attempt_idx + 1
+                if attempt_idx > 0:
+                    total_retries += 1
+                try:
+                    # Do not repeat an already-completed side-effecting action when only verification failed
+                    if not action_completed or bool(raw_step.get("idempotent_replay")):
+                        out = step_executor(raw_step)
+                        if asyncio.iscoroutine(out) or hasattr(out, "__await__"):
+                            out = await out
+                        last_outcome = out
+                        if isinstance(out, dict):
+                            if out.get("ok") is True and not out.get("error"):
+                                action_completed = True
+                        elif out is not None and out is not False:
+                            action_completed = True
+
+                    if verify_fn is not None:
+                        v = verify_fn(raw_step, last_outcome)
+                        if asyncio.iscoroutine(v) or hasattr(v, "__await__"):
+                            v = await v
+                        verified = bool(v)
+                    elif isinstance(last_outcome, dict):
+                        verified = (last_outcome.get("ok") is True) and not last_outcome.get("error")
+                    else:
+                        verified = bool(last_outcome)
+
+                    if verified:
+                        break
+                    last_error = (
+                        str(last_outcome.get("error") or "verification failed")
+                        if isinstance(last_outcome, dict)
+                        else "verification returned False"
+                    )
+                except Exception as exc:
+                    last_error = str(exc) or type(exc).__name__
+                    verified = False
+
+            if verified:
+                step_results[idx]["status"] = "VERIFIED"
+                step_results[idx]["result"] = last_outcome
+                if state_manager is not None and task_id:
+                    state_manager.set_step_status(
+                        task_id,
+                        step_id,
+                        "VERIFIED",
+                        idempotency_key=idem_key,
+                        result=last_outcome,
+                    )
+                ok_ev = await self.emit_step_event(
+                    PLAN_STEP_VERIFIED,
+                    step_index=idx + 1,
+                    step_id=step_id,
+                    title=title,
+                    status="VERIFIED",
+                    detail=f"Step {idx + 1} done: {title}",
+                    step_callback=step_callback,
+                )
+                events.append(ok_ev)
+            else:
+                step_results[idx]["status"] = "FAILED"
+                step_results[idx]["error"] = last_error or "unknown failure"
+                stopped_on_step = step_id
+                if state_manager is not None and task_id:
+                    state_manager.set_step_status(
+                        task_id,
+                        step_id,
+                        "FAILED",
+                        idempotency_key=idem_key,
+                        error=step_results[idx]["error"],
+                    )
+                fail_ev = await self.emit_step_event(
+                    PLAN_STEP_FAILED,
+                    step_index=idx + 1,
+                    step_id=step_id,
+                    title=title,
+                    status="FAILED",
+                    detail=f"Step {idx + 1} failed: {step_results[idx]['error']}",
+                    step_callback=step_callback,
+                )
+                events.append(fail_ev)
+                # Strict sequential gating: Step N+1 MUST NOT run if Step N is not VERIFIED.
+                break
+
+        all_verified = all(s["status"] == "VERIFIED" for s in step_results)
+        status_label = "Done" if all_verified else ("Partial" if any(s["status"] == "VERIFIED" for s in step_results) else "Blocked")
+        verified_lines = [
+            f"{i + 1}) {s['title']}"
+            for i, s in enumerate(step_results)
+            if s["status"] == "VERIFIED"
+        ]
+        if all_verified:
+            raw_report = (
+                f"Status: Done\n"
+                f"What I did: {'; '.join(verified_lines)}\n"
+                f"Result: All {len(step_results)} steps VERIFIED.\n"
+                f"Next: Awaiting Boss's next command."
+            )
+        else:
+            failed_step = next((s for s in step_results if s["status"] == "FAILED"), None)
+            err_detail = failed_step["error"] if failed_step else "step verification incomplete"
+            raw_report = (
+                f"Status: {status_label}\n"
+                f"What I did: {'; '.join(verified_lines) if verified_lines else 'None'}\n"
+                f"Result: Step '{stopped_on_step}' failed after {effective_retries} retries: {err_detail}\n"
+                f"Next: Boss, error check karke batayein kaise proceed karein."
+            )
+
+        self_check = self.self_check_report(raw_report, step_results)
+        return HumanLoopResult(
+            ok=all_verified and self_check["ok"],
+            status=status_label,
+            plan=plan_titles,
+            plan_emitted_before_act=True,
+            steps=step_results,
+            events=events,
+            retries_used=total_retries,
+            stopped_on_step=stopped_on_step,
+            self_check=self_check,
+            report_text=self_check["safe_reply"],
+        )
 
     def update_provider_key(self, provider: str, api_key: str) -> None:
         """Hot-reload API key on an adapter and clear session auth-skip state."""
@@ -301,6 +638,7 @@ class ShadowBrain:
                             total_tokens=resp.total_tokens,
                         )
                     validated_calls, tool_errors = self._validate_response_tools(resp)
+                    extracted_plan = self.extract_plan_steps(resp.text, validated_calls)
                     if not enable_tools and resp.text:
                         self.budget.set_cached_response(
                             prompt=cache_prompt,
@@ -320,6 +658,7 @@ class ShadowBrain:
                         validated_tool_calls=validated_calls,
                         tool_errors=tool_errors,
                         context_snapshot=messages,
+                        plan_steps=extracted_plan,
                     )
                 except ProviderError as err:
                     if err.kind == "auth":

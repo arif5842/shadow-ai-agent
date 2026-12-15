@@ -11,13 +11,16 @@ from backend.ai.tool_schema import (
     ParsedToolCall,
     ToolValidationError,
     error_envelope,
+    register_dynamic_tool_schema,
     success_envelope,
+    unregister_dynamic_tool_schema,
     validate_tool_call_gates_1_2,
 )
 from backend.automation.office_tools import OfficeTools
 from backend.automation.pc_controller import PCController
 from backend.automation.screen_vision import ScreenVisionEngine
 from backend.recovery.logger import get_logger, redact_secrets
+from backend.security.security_manager import _HARD_DENY_TEXT_RE, _SENSITIVE_PATH_TOKENS
 
 logger = get_logger("shadow.tool_registry")
 
@@ -94,6 +97,15 @@ def default_permission_classifier(tool_name: str, args: dict[str, Any]) -> str:
     }:
         return "LEVEL_1"
 
+    if tool_name.startswith("skill__"):
+        for v in args.values():
+            sval = str(v)
+            if _HARD_DENY_TEXT_RE.search(sval) or any(
+                tok in sval.lower() for tok in _SENSITIVE_PATH_TOKENS
+            ):
+                return "HARD_DENY"
+        return "LEVEL_2"
+
     return "HARD_DENY"
 
 
@@ -154,6 +166,71 @@ class ToolRegistry:
             return sorted(self._tools.keys())
         m = mode.upper()
         return sorted(k for k, v in self._tools.items() if m in v.allowed_modes)
+
+    def register_skill_tool(
+        self,
+        skill_name: str,
+        *,
+        description: str,
+        input_schema: dict[str, Any],
+        level: int,
+        skill_manager: Any,
+        offline_capable: bool = True,
+    ) -> str:
+        """Auto-register an installed skill as 'skill__<name>' with 6-gate schema enforcement."""
+        tool_name = f"skill__{skill_name}"
+        lvl_num = int(level)
+        perm = "LEVEL_1" if lvl_num <= 1 else ("LEVEL_3" if lvl_num >= 3 else "LEVEL_2")
+        modes = (
+            frozenset({"ONLINE", "OFFLINE", "AUTOMATIC"})
+            if offline_capable
+            else frozenset({"ONLINE", "AUTOMATIC"})
+        )
+        register_dynamic_tool_schema(tool_name, description, input_schema)
+
+        async def _skill_handler(args: dict[str, Any]) -> Any:
+            # Gate 4 already enforced user confirmation when perm is LEVEL_2/LEVEL_3.
+            out = await skill_manager.execute_skill(
+                skill_name,
+                args,
+                confirmed=(perm in {"LEVEL_2", "LEVEL_3"}),
+            )
+            if not out.get("ok"):
+                raise RuntimeError(str(out.get("error") or "Skill execution failed."))
+            return out
+
+        self.register(
+            tool_name,
+            _skill_handler,
+            allowed_modes=modes,
+            default_permission=perm,
+        )
+        return tool_name
+
+    def unregister_skill_tool(self, skill_name: str) -> None:
+        """Remove dynamic 'skill__<name>' registration when disabled or uninstalled."""
+        tool_name = f"skill__{skill_name}"
+        self._tools.pop(tool_name, None)
+        unregister_dynamic_tool_schema(tool_name)
+
+    def sync_skills_from_manager(self, skill_manager: Any) -> list[str]:
+        """Synchronize all enabled installed skills into ToolRegistry & TOOL_SCHEMAS."""
+        for existing_name in [k for k in list(self._tools.keys()) if k.startswith("skill__")]:
+            self.unregister_skill_tool(existing_name[len("skill__") :])
+        registered: list[str] = []
+        for sk in skill_manager.list_skills(enabled_only=True):
+            manifest = sk["manifest"]
+            registered.append(
+                self.register_skill_tool(
+                    sk["name"],
+                    description=manifest["description"],
+                    input_schema=manifest["input_schema"],
+                    level=int(sk["level"]),
+                    skill_manager=skill_manager,
+                    offline_capable=bool(manifest.get("offline_capable", True)),
+                )
+            )
+        return registered
 
     def _register_defaults(self) -> None:
         all_modes = frozenset({"ONLINE", "OFFLINE", "AUTOMATIC"})
@@ -300,6 +377,20 @@ class ToolRegistry:
     ) -> dict[str, Any]:
         # Gate 4: Permission classification
         level = self._classifier(tool_name, args)
+        if tool_name.startswith("skill__"):
+            # Inspect args for hard-deny / sensitive tokens; allow registered skill level otherwise.
+            arg_bad = any(
+                isinstance(v, str)
+                and (
+                    _HARD_DENY_TEXT_RE.search(v)
+                    or any(tok in v.lower() for tok in _SENSITIVE_PATH_TOKENS)
+                )
+                for v in args.values()
+            )
+            if arg_bad:
+                level = "HARD_DENY"
+            else:
+                level = reg.default_permission
         if level == "HARD_DENY":
             return error_envelope(
                 tool_name, f"gate4 rejected: {tool_name!r} is HARD_DENY under security policy."

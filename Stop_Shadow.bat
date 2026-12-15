@@ -43,7 +43,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "if (Test-Path $cfgPath) { try { $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json; if ($cfg.app.port) { $port = [int]$cfg.app.port } } catch {} }" ^
   "$secret = '';" ^
   "$envPath = Join-Path $root '.env';" ^
-  "if (Test-Path $envPath) { foreach ($l in Get-Content $envPath) { if ($l -match '^SHADOW_AUTH_SECRET=(.*)$') { $secret = $matches[1].Trim().Trim('\"') } } }" ^
+  "if (Test-Path $envPath) { foreach ($l in Get-Content $envPath) { if ($l -match '^SHADOW_AUTH_SECRET=(.*)$') { $secret = $matches[1].Trim().Trim([char]34) } } }" ^
   "try {" ^
   "  $hdrs = @{}; if ($secret) { $hdrs['X-Shadow-Local-Secret'] = $secret };" ^
   "  Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:' + $port + '/api/shutdown') -Headers $hdrs -TimeoutSec 5 | Out-Null;" ^

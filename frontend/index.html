@@ -2,7 +2,6 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>SHADOW / Spatial Intelligence Console</title>
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
   <link rel="manifest" href="/assets/manifest.json" />
@@ -52,6 +51,7 @@
       <button type="button" data-tab="ai" aria-pressed="false">AI MONITOR</button>
       <button type="button" data-tab="security" aria-pressed="false">SECURITY</button>
       <button type="button" data-tab="evolution" aria-pressed="false">EVOLUTION</button>
+      <button type="button" data-tab="skills" aria-pressed="false">SKILLS</button>
       <button type="button" data-tab="settings" aria-pressed="false">SETTINGS</button>
       <span class="nav-note" id="nav-provider-note">LOCALHOST 127.0.0.1:8765 · ZERO CDN</span>
     </nav>
@@ -116,8 +116,10 @@
           </div>
 
           <div class="core-bottom">
+            <div id="live-dialogue" class="live-dialogue" aria-live="polite"></div>
             <p id="coreMessage">Boss, SHADOW Spatial Console online hai.</p>
             <div class="controls">
+              <button id="btn-live-talk" type="button" aria-pressed="false">LIVE TALK: OFF</button>
               <button id="hold" type="button" aria-pressed="false">HOLD</button>
               <button id="scan" type="button">SCAN PULSE</button>
               <label>DEPTH <input id="depth" type="range" min="0" max="100" value="65" aria-label="Holographic depth" /></label>
@@ -161,6 +163,10 @@
             <div class="subcard">
               <h3>SWARM DAG &amp; SWITCH HISTORY</h3>
               <pre id="ai-switches-box" class="mono-box">Chain Mode active.</pre>
+              <details id="ai-plan-review-details" style="margin-top:8px;">
+                <summary id="ai-plan-review-summary" class="sub" style="cursor:pointer;">Plan Review: 0/10 · 0 warnings</summary>
+                <pre id="ai-plan-review-list" class="mono-box" style="margin-top:6px;">No plan reviews recorded yet.</pre>
+              </details>
             </div>
           </div>
         </div>
@@ -240,6 +246,7 @@
                 <label class="sub"><input id="set-voice-toggle" type="checkbox" checked /> Voice Output (TTS)</label>
                 <label class="sub"><input id="set-online-tts-toggle" type="checkbox" checked /> Online Voice (edge-tts -&gt; SAPI5 fallback)</label>
                 <label class="sub"><input id="set-wake-toggle" type="checkbox" /> Wake Word (default OFF)</label>
+                <label class="sub"><input id="set-continuous-toggle" type="checkbox" /> Continuous Conversation (Live Talk)</label>
                 <label class="sub">Rate <span id="set-voice-rate-val">1.0x</span>:
                   <input id="set-voice-rate" type="range" min="0.6" max="1.6" step="0.1" value="1.0" />
                 </label>
@@ -273,6 +280,49 @@
               </div>
             </div>
           </div>
+          <div class="subcard" style="margin-top:10px;">
+            <h3>STORAGE &amp; RETENTION <span id="storage-summary-line">Measuring...</span></h3>
+            <div id="storage-bars-box" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;">
+              <p class="sub">Loading storage breakdown...</p>
+            </div>
+            <div class="row" style="justify-content:flex-start;flex-wrap:wrap;gap:6px;">
+              <button id="btn-storage-refresh" type="button" class="btn">Refresh Storage</button>
+              <button id="btn-cleanup-safe" type="button" class="btn">Safe Cleanup</button>
+              <button id="btn-cleanup-backups" type="button" class="btn">Prune Backups</button>
+              <button id="btn-cleanup-screenshots" type="button" class="btn">Clear Screenshots</button>
+            </div>
+            <div class="row" style="justify-content:flex-start;flex-wrap:wrap;gap:6px;margin-top:8px;">
+              <input id="wipe-confirm-input" type="text" class="field-input" placeholder="Type CONFIRM WIPE" style="max-width:210px;" autocomplete="off" />
+              <button id="btn-cleanup-wipe" type="button" class="btn amber">Level 3 Wipe (Keep Ledger &amp; Skills)</button>
+            </div>
+            <p id="storage-action-msg" class="sub" style="margin-top:6px;"></p>
+          </div>
+        </div>
+
+        <!-- SKILLS PANEL -->
+        <div class="subpanel-overlay" data-panel="skills">
+          <div class="subgrid-2">
+            <div class="subcard">
+              <h3>INSTALLED SKILLS &amp; STATS</h3>
+              <div id="skills-list-box" style="display:flex;flex-direction:column;gap:8px;">
+                <p class="sub">Loading installed skills...</p>
+              </div>
+              <p id="skills-action-msg" class="sub" style="margin-top:8px;"></p>
+            </div>
+            <div class="subcard">
+              <h3>INSTALL SKILL (LEVEL 3 CONFIRMATION)</h3>
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                <label class="sub">Local skill folder path:
+                  <input id="skill-install-path" type="text" class="field-input" placeholder="workspace/skills/example_echo" />
+                </label>
+                <div class="row" style="justify-content:flex-start;gap:8px;">
+                  <button id="btn-skill-install" type="button" class="btn">Install Skill (Level 3)</button>
+                  <button id="btn-skill-refresh" type="button" class="btn">Refresh</button>
+                </div>
+                <pre id="skills-stats-box" class="mono-box">No skill usage recorded yet.</pre>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -292,7 +342,7 @@
             <div>
               <div class="eyebrow">AI PROVIDER</div>
               <div class="big" id="conn-provider" style="font-size:20px;">LOCAL</div>
-              <span class="sub" id="conn-provider-sub">Text-only / Ready</span>
+              <span class="sub" id="conn-provider-sub">Voice + Tools Ready</span>
             </div>
           </div>
           <div class="data-line"><span>VOICE CHANNEL</span><b id="conn-voice-state">READY (HYBRID)</b></div>

@@ -19,8 +19,14 @@ from backend.api.routes import (
     _format_budget_summary,
     _handle_shadow_lifecycle,
     _run_brain_with_tools,
+    get_memory_manager_from_state,
+    get_storage_manager_from_state,
     get_voice_engine_from_state,
+    handle_storage_chat_command,
+    handle_voice_control_fast_path,
+    record_chat_exchange,
     sign_session_token,
+    stream_conversational_brain,
 )
 from backend.voice.voice_engine import split_sentences
 from backend.automation.pc_controller import PCController
@@ -176,6 +182,15 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     async def _push_telemetry() -> None:
         while True:
             await websocket.send_text(json.dumps(_telemetry_payload(websocket.app.state)))
+            try:
+                sm = get_storage_manager_from_state(websocket.app.state)
+                cap_state = sm.enforce_caps(sm.measure_usage(record_metric=False))
+                if cap_state.get("warn"):
+                    await websocket.send_text(
+                        json.dumps({"type": "STORAGE_WARN", "data": cap_state})
+                    )
+            except Exception:
+                pass
             await asyncio.sleep(poll_interval)
 
     telemetry_task = asyncio.create_task(_push_telemetry())
@@ -189,22 +204,43 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         sentences = split_sentences(spoken_text)[:8]
         if not sentences and spoken_text.strip():
             sentences = [spoken_text.strip()]
-        for idx, sent in enumerate(sentences):
-            if gen != ve._tts_generation:
-                break
-            chunk = await ve.synthesize_sentence(sent, generation=gen)
-            if chunk.error == "Cancelled by barge-in." or gen != ve._tts_generation:
-                break
-            await websocket.send_text(
-                json.dumps(
-                    {
-                        "type": "tts_chunk",
-                        "index": idx,
-                        "total": len(sentences),
-                        **chunk.to_dict(),
-                    }
+        tasks = [
+            asyncio.create_task(ve.synthesize_sentence(sent, generation=gen))
+            for sent in sentences
+        ]
+        try:
+            for idx, tsk in enumerate(tasks):
+                if gen != ve._tts_generation:
+                    break
+                chunk = await tsk
+                if chunk.error == "Cancelled by barge-in." or gen != ve._tts_generation:
+                    break
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "tts_chunk",
+                            "index": idx,
+                            "total": len(sentences),
+                            **chunk.to_dict(),
+                        }
+                    )
                 )
-            )
+        finally:
+            for tsk in tasks:
+                if not tsk.done():
+                    tsk.cancel()
+
+    async def _send_reply_and_speak(payload: dict[str, Any], speak_enabled: bool) -> None:
+        nonlocal tts_task
+        await websocket.send_text(json.dumps(payload))
+        reply_str = str(payload.get("text") or "").strip()
+        if speak_enabled and reply_str:
+            ve = get_voice_engine_from_state(websocket.app.state)
+            if ve.get_settings().enabled:
+                if tts_task is not None and not tts_task.done():
+                    tts_task.cancel()
+                ve.cancel_tts()
+                tts_task = asyncio.create_task(_stream_tts_over_ws(reply_str))
 
     try:
         await websocket.send_text(
@@ -248,20 +284,36 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     tts_task = asyncio.create_task(_stream_tts_over_ws(speak_text))
             elif msg_type == "command":
                 text = str(msg.get("text", "")).strip()
+                speak_requested = bool(msg.get("speak", False))
                 if not text:
+                    await _send_reply_and_speak(
+                        {
+                            "type": "reply",
+                            "fast_path": False,
+                            "provider": "local-foundation",
+                            "text": "Boss, command khali tha.",
+                        },
+                        speak_requested,
+                    )
+                    continue
+
+                lower_text = text.lower()
+                storage_cmd = handle_storage_chat_command(text, websocket.app.state)
+                if storage_cmd is not None:
                     await websocket.send_text(
                         json.dumps(
                             {
                                 "type": "reply",
-                                "fast_path": False,
-                                "provider": "local-foundation",
-                                "text": "Boss, command khali tha.",
+                                "fast_path": True,
+                                "provider": "storage-manager",
+                                "storage": storage_cmd.get("storage"),
+                                "open_storage_wipe_modal": storage_cmd.get("open_storage_wipe_modal", False),
+                                "text": storage_cmd.get("reply", ""),
                             }
                         )
                     )
                     continue
 
-                lower_text = text.lower()
                 if any(phrase in lower_text for phrase in MEMORY_CLEAR_PHRASES):
                     mm = getattr(websocket.app.state, "memory_manager", None)
                     if mm is None:
@@ -345,16 +397,11 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                             str(fp_match.arguments.get("action", "")), websocket.app.state
                         )
                     elif fp_match.tool_name == "voice_control":
-                        enabled = bool(fp_match.arguments.get("enabled", True))
-                        websocket.app.state.config_manager.update({"voice": {"enabled": enabled}})
-                        ve = get_voice_engine_from_state(websocket.app.state)
-                        if not enabled:
-                            ve.cancel_tts()
-                            if tts_task is not None and not tts_task.done():
-                                tts_task.cancel()
-                            reply_text = "Boss, voice mute kar di hai — ab sirf text mein reply karunga."
-                        else:
-                            reply_text = "Boss, voice mode on kar diya hai — ab har reply bol kar bhi bataunga."
+                        enabled, reply_text = handle_voice_control_fast_path(
+                            fp_match.arguments, websocket.app.state
+                        )
+                        if not enabled and tts_task is not None and not tts_task.done():
+                            tts_task.cancel()
                         await websocket.send_text(
                             json.dumps(
                                 {
@@ -392,11 +439,20 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     }
                     if hud_action:
                         payload["hud_action"] = hud_action
-                    await websocket.send_text(json.dumps(payload))
+                    await _send_reply_and_speak(payload, speak_requested)
                     continue
 
                 brain = _get_or_create_ws_brain(websocket.app.state)
                 tm = _get_or_create_ws_task_manager(websocket.app.state)
+                mm = get_memory_manager_from_state(websocket.app.state)
+                history = mm.get_turns("default", limit=10)
+
+                await websocket.send_text(json.dumps({"type": "status", "state": "thinking"}))
+
+                async def _ws_step_callback(step_event: dict[str, Any]) -> None:
+                    await websocket.send_text(json.dumps(step_event))
+
+                brain.set_step_callback(_ws_step_callback)
 
                 active_mode = str(
                     websocket.app.state.config_manager.get("mode", "OFFLINE")
@@ -409,20 +465,67 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         "automation.blur_taskbar_notifications", False
                     )
                 )
-                result, tools_used, pending_cloud = await _run_brain_with_tools(
-                    brain=brain,
-                    tm=tm,
-                    user_message=text,
-                    history=[],
-                    mode=active_mode,
-                    target_monitor=target_mon,
-                    blur_taskbar_notifications=blur_notif,
-                )
+                ve_ws = get_voice_engine_from_state(websocket.app.state)
+                can_stream_tts = speak_requested and ve_ws.get_settings().enabled
+                sentence_q: asyncio.Queue[str | None] | None = None
+                tts_gen_id: int | None = None
+                if can_stream_tts:
+                    if tts_task is not None and not tts_task.done():
+                        tts_task.cancel()
+                    tts_gen_id = ve_ws.cancel_tts()
+                    sentence_q = asyncio.Queue()
+
+                    async def _live_sentence_tts_worker(
+                        q: asyncio.Queue[str | None], gen: int
+                    ) -> None:
+                        idx = 0
+                        while True:
+                            sent = await q.get()
+                            if sent is None or gen != ve_ws._tts_generation:
+                                break
+                            chunk = await ve_ws.synthesize_sentence(sent, generation=gen)
+                            if chunk.error == "Cancelled by barge-in." or gen != ve_ws._tts_generation:
+                                break
+                            await websocket.send_text(
+                                json.dumps(
+                                    {
+                                        "type": "tts_chunk",
+                                        "index": idx,
+                                        **chunk.to_dict(),
+                                    }
+                                )
+                            )
+                            idx += 1
+
+                    tts_task = asyncio.create_task(_live_sentence_tts_worker(sentence_q, tts_gen_id))
+
+                async def _on_sentence(sent: str) -> None:
+                    await websocket.send_text(json.dumps({"type": "reply_chunk", "text": sent}))
+                    if sentence_q is not None:
+                        await sentence_q.put(sent)
+
+                try:
+                    result, tools_used, pending_cloud = await stream_conversational_brain(
+                        brain=brain,
+                        tm=tm,
+                        user_message=text,
+                        history=history,
+                        mode=active_mode,
+                        on_sentence=_on_sentence,
+                        target_monitor=target_mon,
+                        blur_taskbar_notifications=blur_notif,
+                    )
+                finally:
+                    brain.set_step_callback(None)
+                    if sentence_q is not None:
+                        await sentence_q.put(None)
+                record_chat_exchange(websocket.app.state, text, result.text or "")
                 await websocket.send_text(
                     json.dumps(
                         {
                             "type": "reply",
                             "fast_path": False,
+                            "streamed_tts": can_stream_tts,
                             "provider": result.provider,
                             "model": result.model,
                             "tools_used": tools_used,

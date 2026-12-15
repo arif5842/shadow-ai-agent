@@ -31,6 +31,7 @@ from backend.api.routes import (
 )
 from backend.api.websocket import ws_router
 from backend.memory.database import DEFAULT_DB_PATH, init_db
+from backend.memory.storage_manager import StorageManager
 from backend.recovery.logger import get_logger
 from backend.recovery.recovery_manager import RecoveryManager
 from backend.recovery.self_evolution_manager import SelfEvolutionManager
@@ -259,6 +260,14 @@ def create_app(
                         pass
 
         watchdog_task = asyncio.create_task(_ollama_idle_watchdog())
+        storage_mgr = StorageManager(
+            shadow_root=SHADOW_ROOT,
+            db_path=resolved_db,
+            config_manager=cfg_mgr,
+            ledger=ledger,
+        )
+        app.state.storage_manager = storage_mgr
+        storage_mgr.start_daily_scheduler()
 
         evo_state = evo_mgr.read_evolution_state()
         evo_health_task = None
@@ -281,6 +290,7 @@ def create_app(
         try:
             yield
         finally:
+            await storage_mgr.stop_daily_scheduler()
             if evo_health_task is not None and not evo_health_task.done():
                 evo_health_task.cancel()
             watchdog_task.cancel()

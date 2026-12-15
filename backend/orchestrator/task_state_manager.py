@@ -33,6 +33,12 @@ RECOVERABLE_STATES = frozenset(
     {"PLANNING", "RUNNING", "SWARM_EXECUTING", "PAUSED", "RECOVERING"}
 )
 
+STEP_STATUSES = frozenset({"PENDING", "ATTEMPTED", "VERIFIED", "FAILED"})
+
+
+class TaskCancelledError(RuntimeError):
+    """Raised when attempting to transition or resume a CANCELLED task."""
+
 
 class TaskStateManager:
     """Manages SQLite task lifecycle, idempotency checkpoints, and file diffs."""
@@ -62,7 +68,19 @@ class TaskStateManager:
     ) -> str:
         tid = task_id or str(uuid.uuid4())
         now = self._now()
-        checkpoints = {"completed_idempotency_keys": [], "step_results": {}}
+        step_statuses: dict[str, dict[str, Any]] = {}
+        step_signatures: dict[str, str] = {}
+        for idx, step in enumerate(pending_steps or []):
+            sid = str(step.get("step_id") or f"step_{idx + 1}").strip()
+            if sid:
+                step_statuses[sid] = {"status": "PENDING", "updated_at": now}
+                step_signatures[sid] = self.step_operation_digest(step)
+        checkpoints = {
+            "completed_idempotency_keys": [],
+            "step_results": {},
+            "step_statuses": step_statuses,
+            "step_signatures": step_signatures,
+        }
         with db_session(self._db_path) as conn:
             conn.execute(
                 """
@@ -124,18 +142,23 @@ class TaskStateManager:
             raise ValueError(f"Invalid task state: {new_state!r}")
         now = self._now()
         with db_session(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
-                "SELECT mode, swarm_graph_json, pending_steps_json FROM tasks WHERE task_id = ?",
+                "SELECT state, mode, swarm_graph_json, pending_steps_json FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             if cur is None:
                 raise KeyError(f"Task not found: {task_id}")
-            conn.execute(
+            if str(cur["state"]) == "CANCELLED" and new_state != "CANCELLED":
+                raise TaskCancelledError(
+                    f"Task {task_id} is CANCELLED and cannot transition to {new_state}."
+                )
+            res = conn.execute(
                 """
                 UPDATE tasks
                 SET state = ?, error_text = ?, mode = ?, swarm_graph_json = ?,
                     pending_steps_json = ?, updated_at = ?
-                WHERE task_id = ?
+                WHERE task_id = ? AND (state != 'CANCELLED' OR ? = 'CANCELLED')
                 """,
                 (
                     new_state,
@@ -149,8 +172,113 @@ class TaskStateManager:
                     else cur["pending_steps_json"],
                     now,
                     task_id,
+                    new_state,
                 ),
             )
+            if res.rowcount == 0:
+                raise TaskCancelledError(
+                    f"Task {task_id} was concurrently CANCELLED."
+                )
+
+    @staticmethod
+    def step_operation_digest(step: dict[str, Any]) -> str:
+        """Compute deterministic hash of a step's tool + arguments so rewrites invalidate stale keys."""
+        payload = {
+            "tool_name": str(step.get("tool_name") or ""),
+            "arguments": step.get("arguments") or {},
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+
+    def persist_reviewed_steps_and_transition(
+        self,
+        task_id: str,
+        accepted_steps: list[dict[str, Any]],
+        new_state: str,
+        *,
+        mode: str | None = None,
+    ) -> None:
+        """Atomically persist reviewed steps, invalidate rewritten step checkpoints, and transition state."""
+        if new_state not in TASK_STATES:
+            raise ValueError(f"Invalid task state: {new_state!r}")
+        now = self._now()
+        with db_session(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT state, mode, completed_steps_json, checkpoints_json FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Task not found: {task_id}")
+            if str(row["state"]) == "CANCELLED" and new_state != "CANCELLED":
+                raise TaskCancelledError(
+                    f"Task {task_id} is CANCELLED and cannot transition to {new_state}."
+                )
+
+            completed = json.loads(row["completed_steps_json"])
+            checkpoints = json.loads(row["checkpoints_json"])
+            step_sigs = checkpoints.setdefault("step_signatures", {})
+            step_statuses = checkpoints.setdefault("step_statuses", {})
+            step_results = checkpoints.setdefault("step_results", {})
+            keys = checkpoints.setdefault("completed_idempotency_keys", [])
+
+            changed_step_ids: set[str] = set()
+            changed_idem_keys: set[str] = set()
+            new_pending: list[dict[str, Any]] = []
+            for idx, step in enumerate(accepted_steps):
+                s_copy = dict(step)
+                sid = str(s_copy.get("step_id") or f"step_{idx + 1}")
+                digest = self.step_operation_digest(s_copy)
+                prev_digest = step_sigs.get(sid)
+                if prev_digest and prev_digest != digest:
+                    changed_step_ids.add(sid)
+                    old_key = str((step_statuses.get(sid) or {}).get("idempotency_key") or "")
+                    if old_key:
+                        changed_idem_keys.add(old_key)
+                    if s_copy.get("idempotency_key"):
+                        changed_idem_keys.add(str(s_copy["idempotency_key"]))
+                    step_statuses[sid] = {"status": "PENDING", "updated_at": now}
+                    step_results.pop(sid, None)
+                elif sid not in step_statuses:
+                    step_statuses[sid] = {"status": "PENDING", "updated_at": now}
+                step_sigs[sid] = digest
+                new_pending.append(s_copy)
+
+            if changed_step_ids:
+                for c in completed:
+                    if str(c.get("step_id")) in changed_step_ids and c.get("idempotency_key"):
+                        changed_idem_keys.add(str(c["idempotency_key"]))
+                completed = [c for c in completed if str(c.get("step_id")) not in changed_step_ids]
+                checkpoints["completed_idempotency_keys"] = [
+                    k for k in keys if k not in changed_idem_keys
+                ]
+
+            verified_ids = {str(c.get("step_id")) for c in completed}
+            pending_filtered = [
+                s for i, s in enumerate(new_pending)
+                if str(s.get("step_id") or f"step_{i + 1}") not in verified_ids
+            ]
+
+            res = conn.execute(
+                """
+                UPDATE tasks
+                SET state = ?, mode = ?, completed_steps_json = ?,
+                    pending_steps_json = ?, checkpoints_json = ?, updated_at = ?
+                WHERE task_id = ? AND state != 'CANCELLED'
+                """,
+                (
+                    new_state,
+                    mode if mode is not None else row["mode"],
+                    json.dumps(completed),
+                    json.dumps(pending_filtered),
+                    json.dumps(checkpoints),
+                    now,
+                    task_id,
+                ),
+            )
+            if res.rowcount == 0:
+                raise TaskCancelledError(f"Task {task_id} was concurrently CANCELLED.")
 
     def has_completed_idempotency_key(self, task_id: str, idempotency_key: str) -> bool:
         task = self.get_task(task_id)
@@ -158,6 +286,101 @@ class TaskStateManager:
             return False
         keys = task["checkpoints"].get("completed_idempotency_keys", [])
         return idempotency_key in keys
+
+    def set_step_status(
+        self,
+        task_id: str,
+        step_id: str,
+        status: str,
+        idempotency_key: str | None = None,
+        result: Any = None,
+        error: str | None = None,
+    ) -> None:
+        """Persist per-step status (PENDING/ATTEMPTED/VERIFIED/FAILED); only VERIFIED completes a step."""
+        if status not in STEP_STATUSES:
+            raise ValueError(f"Invalid step status: {status!r}")
+        now = self._now()
+        with db_session(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT completed_steps_json, pending_steps_json, checkpoints_json FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Task not found: {task_id}")
+
+            completed = json.loads(row["completed_steps_json"])
+            pending = json.loads(row["pending_steps_json"])
+            checkpoints = json.loads(row["checkpoints_json"])
+            step_statuses = checkpoints.setdefault("step_statuses", {})
+
+            entry: dict[str, Any] = {"status": status, "updated_at": now}
+            if idempotency_key:
+                entry["idempotency_key"] = idempotency_key
+            if error:
+                entry["error"] = error
+            step_statuses[step_id] = entry
+
+            if status == "VERIFIED":
+                if idempotency_key:
+                    keys = checkpoints.setdefault("completed_idempotency_keys", [])
+                    if idempotency_key not in keys:
+                        keys.append(idempotency_key)
+                if result is not None:
+                    checkpoints.setdefault("step_results", {})[step_id] = result
+                if not any(s.get("step_id") == step_id for s in completed):
+                    completed.append(
+                        {"step_id": step_id, "idempotency_key": idempotency_key or ""}
+                    )
+                pending = [s for s in pending if s.get("step_id") != step_id]
+
+            conn.execute(
+                """
+                UPDATE tasks
+                SET completed_steps_json = ?, pending_steps_json = ?,
+                    checkpoints_json = ?, updated_at = ?
+                WHERE task_id = ?
+                """,
+                (
+                    json.dumps(completed),
+                    json.dumps(pending),
+                    json.dumps(checkpoints),
+                    now,
+                    task_id,
+                ),
+            )
+
+    def get_step_statuses(self, task_id: str) -> dict[str, dict[str, Any]]:
+        """Return persisted per-step status map for a task."""
+        task = self.get_task(task_id)
+        if task is None:
+            return {}
+        return dict(task["checkpoints"].get("step_statuses", {}))
+
+    def get_last_verified_step(self, task_id: str) -> str | None:
+        """Return the last VERIFIED step_id, ignoring ATTEMPTED/FAILED steps."""
+        task = self.get_task(task_id)
+        if task is None:
+            return None
+        step_statuses = task["checkpoints"].get("step_statuses", {})
+        for step in reversed(task.get("completed_steps", [])):
+            sid = str(step.get("step_id", ""))
+            if sid and step_statuses.get(sid, {}).get("status", "VERIFIED") == "VERIFIED":
+                return sid
+        return None
+
+    def get_resume_steps(self, task_id: str) -> list[dict[str, Any]]:
+        """Return remaining steps starting strictly after the last VERIFIED step (never skipping ATTEMPTED)."""
+        task = self.get_task(task_id)
+        if task is None:
+            return []
+        step_statuses = task["checkpoints"].get("step_statuses", {})
+        return [
+            step
+            for step in task.get("pending_steps", [])
+            if step_statuses.get(str(step.get("step_id", "")), {}).get("status")
+            != "VERIFIED"
+        ]
 
     def record_step_checkpoint(
         self,
@@ -169,6 +392,7 @@ class TaskStateManager:
         """Persist completed step and idempotency key atomically inside SQLite."""
         now = self._now()
         with db_session(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT completed_steps_json, pending_steps_json, checkpoints_json FROM tasks WHERE task_id = ?",
                 (task_id,),
@@ -184,6 +408,11 @@ class TaskStateManager:
             if idempotency_key not in keys:
                 keys.append(idempotency_key)
             checkpoints.setdefault("step_results", {})[step_id] = result
+            checkpoints.setdefault("step_statuses", {})[step_id] = {
+                "status": "VERIFIED",
+                "idempotency_key": idempotency_key,
+                "updated_at": now,
+            }
 
             if not any(s.get("step_id") == step_id for s in completed):
                 completed.append({"step_id": step_id, "idempotency_key": idempotency_key})
@@ -217,6 +446,10 @@ class TaskStateManager:
         for r in rows:
             t = self.get_task(str(r["task_id"]))
             if t is not None:
+                step_statuses = t["checkpoints"].get("step_statuses", {})
+                t["step_statuses"] = dict(step_statuses)
+                t["last_verified_step"] = self.get_last_verified_step(t["task_id"])
+                t["resume_steps"] = self.get_resume_steps(t["task_id"])
                 tasks.append(t)
         return tasks
 

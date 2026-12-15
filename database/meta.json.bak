@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "created_at_utc": "2026-12-12T18:14:49.564350+00:00",
+  "protected_files": {
+    "server.py": "b5d4d1b66245e495de48d6f2a90e747f25f19ba5f5426379e3251ce07dc61e70",
+    "backend/security/security_manager.py": "cb12681809f854ed5ba71a0cec6a3d60f2661cef29e9bd4fa46a4a5e47652aba",
+    "backend/security/security_ledger.py": "bd8f8997406ff9b94865ef945e77082b7250a11085c781d75d2760114808ed78",
+    "backend/security/key_manager.py": "92dce88a3bd8c7e71afc648df30c522c5797e44392f5b0c88393a649f08c34d8",
+    "backend/ai/brain.py": "16f81e252c07c9c993d38e09895fb3ea759bc33f4afb16e5a6db55d0d708a412",
+    "backend/automation/pc_controller.py": "b0c276ef77296f4a7025e32cf35f4ce344e01ed291699cb78854ae7e300401eb",
+    "backend/recovery/self_evolution_manager.py": "af01ae5229a802286fc748d77d6df6257e334e93ee5882219b5640d07bed050b",
+    "config/config_manager.py": "b80889e48e5513be765cc8ad1b3bdd0ceb34d31b1eb2baed7702473b8f698ac7",
+    "backend/ai/prompts.py": "b1dd7a715ada2cf79d8d40f0dff93bf250514863ab38b957579633d5babfc18f",
+    "backend/ai/tool_schema.py": "4045c57b70d9d69260d55078289b08606c1e57417a1376e85b4db5ddef3fb5ba"
+  },
+  "note": "Populated and verified by security_ledger.py in Phase 5.",
+  "baseline_initialized_utc": "2026-12-13T10:36:23.830078+00:00"
+}

@@ -164,6 +164,13 @@ class SelfEvolutionManager:
 
         for folder in ("backend", "frontend", "config", "tests"):
             _copy_tree_filtered(self.root / folder, stage_dir / folder)
+        if (self.root / "docs").exists():
+            _copy_tree_filtered(self.root / "docs", stage_dir / "docs")
+        if (self.root / "workspace" / "skills").exists():
+            _copy_tree_filtered(
+                self.root / "workspace" / "skills",
+                stage_dir / "workspace" / "skills",
+            )
         srv = self.root / "server.py"
         if srv.exists():
             shutil.copy2(srv, stage_dir / "server.py")

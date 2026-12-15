@@ -5,7 +5,7 @@
     "host": "127.0.0.1",
     "port": 8765
   },
-  "mode": "AUTOMATIC",
+  "mode": "ONLINE",
   "language": "hinglish",
   "ai": {
     "provider_priority": [
@@ -50,6 +50,7 @@
     "enabled": true,
     "online_tts_enabled": true,
     "wake_word_enabled": false,
+    "continuous_mode": false,
     "rate": 1.0,
     "pitch": 1.0,
     "volume": 1.0

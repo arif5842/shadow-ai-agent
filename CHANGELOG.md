@@ -1,13 +1,19 @@
 # SHADOW Changelog
 
-## [0.1.0-phase1] - 2026-12-12
-### Added (Phase 1 — Foundation)
-- Project directory structure for Windows 11 (primary) and Windows 10 22H2 (legacy).
-- Hash-verified `requirements.txt` compiled against PyPI for Python 3.15.3.
-- Configuration subsystem (`config/config.json`, `config/apps.json`, `config/packages.json`, `config/config_manager.py`).
-- Single SQLite WAL connection factory (`backend/memory/database.py`) enforcing `PRAGMA journal_mode=WAL` and `PRAGMA busy_timeout=5000`.
-- Rotating secret-safe logger (`backend/recovery/logger.py`) with mandatory regex redaction including tracebacks.
-- Localhost-authenticated FastAPI/Uvicorn server (`server.py`, `backend/api/routes.py`, `backend/api/websocket.py`) with exit-code-42 reload and OS profile detection.
-- First-run bootstrap (`setup.py`) and identity-verified process lifecycle scripts (`Start_Shadow.bat`, `Stop_Shadow.bat`).
-- Zero-CDN offline desktop HUD (`frontend/`) with locally bundled Three.js `0.160.1` and static `fallback.html`.
-- `docs/MASTER_PROMPT.md` and Phase 1 unit + manual test suites.
+## [1.0.0] - 2026-12-14
+### Added (Phases 1–8 & Sections 20–23)
+- **Phase 1 (Foundation):** Loopback `127.0.0.1:8765` FastAPI/Uvicorn server (`server.py`, `routes.py`, `websocket.py`), `HttpOnly; SameSite=Strict` session cookies, single SQLite WAL connection factory (`database.py`), secret-redacting logger (`logger.py`), identity-verified `Stop_Shadow.bat`, and zero-CDN Spatial Intelligence Console HUD (`frontend/`).
+- **Phase 2 (AI & Offline Engine):** Multi-provider chain (`Gemini` -> `NVIDIA NIM` -> `Groq` -> `Ollama <= 3B`) with exponential backoff, 2-auth-fail skip, daily SQLite token budgets + 24h response cache (`budget.py`), ReAct XML fallback, prompt-injection tagging (`<UNTRUSTED_DATA>`), and `< 200 ms` local fast-path (`fast_path.py`).
+- **Phase 3 (Windows Automation & Vision):** Path-sandboxed file operations with Unicode NFC normalization, `\\?\` long-path handling, Windows reparse-point/symlink blocking, canonical revalidation (`pc_controller.py`), `OfficeTools` lazy `pandas`/`openpyxl` spreadsheet automation (`office_tools.py`), and Level 1/2 `ScreenVisionEngine`.
+- **Phase 4 (Orchestration & Memory):** 6-gate tool validation pipeline (`tool_registry.py`), checkpoint crash recovery & file conflict `HALT` (`task_manager.py`, `task_state_manager.py`), 3 GB RAM swarm guard, 20-turn memory summarization (`memory_manager.py`), and optional opt-in Supabase sync (`supabase_sync.py`).
+- **Phase 5 (Security & Keys):** Tamper-evident HMAC-SHA256 `SecurityLedger`, `SecurityManager` Level 1/2/3 permissions, and Windows Credential Manager (DPAPI) `KeyManager` with zero `.env` writeback.
+- **Phase 6 (Recovery & Staged Evolution):** Transient retry `RecoveryManager` and staged `SelfEvolutionManager` with backup retention (`pre_promote`), exit-code-`42` restart, and automatic rollback on failed post-reload `/health`.
+- **Phase 7 (Voice):** `VoiceEngine` supporting `edge-tts` (`hi-IN-MadhurNeural`), 2-fail session SAPI5 circuit breaker, cached STA COM SAPI5 fallback, `hinglish_dict.json`, sentence-boundary streaming, instant barge-in, and honest Vosk / Urdu / mic-missing handling.
+- **Sections 20–23 Integration:** `THINK -> PLAN -> ACT -> OBSERVE -> VERIFY -> REPORT` execution discipline, 10-check `PlanReviewer`, isolated `SkillManager` (`workspace/skills/`), and `StorageManager` (5 GB total cap, 80% `STORAGE_WARN`, 100% non-essential block, daily retention, Level 3 `"CONFIRM WIPE"`).
+- **Phase 8 (Optimization & Documentation):** Lazy `pandas`/`openpyxl` imports in `office_tools.py`, cached COM STA SAPI5 worker in `voice_engine.py`, `Stop_Shadow.bat` quote-fix (`[char]34`), plus `BENCHMARKS.md`, `OFFLINE_SETUP.md`, `PRIVACY.md`, `LICENSES.md`, `STORAGE.md`, `THREAT_MODEL.md`, `COVERAGE.md`, `MANUAL_TEST_RESULTS.md`, `README.md`, and `test_no_placeholders.py`.
+
+### Known Issues
+- **Cold & Warm Startup Exceed `< 6 s` / `< 2 s` Targets on 7.28 GiB Hardware:** Measured `12.319 s` cold startup and `4.003 s` warm startup on Windows 11 (`10.0.26300`, `1.56 GiB` free RAM at start) due to FastAPI/Uvicorn + startup `SecurityLedger` verification and Windows Defender scanning; cold was reduced from `29.913 s` via lazy `office_tools.py` imports, and targets remain unchanged in `BENCHMARKS.md`.
+- **Offline Vosk Hindi Model (`vosk-model-small-hi-0.22`) Not Pre-Bundled:** `backend/voice/models/` ships empty pending user consent/download (`~42 MB`); offline Vosk STT returns an honest missing-model notice until bundled (`OFFLINE_SETUP.md`).
+- **Live Protected-File Baseline Drift After Section 23:** `database/meta.json` holds pre-Section-23 hashes for `server.py` and `backend/security/security_ledger.py` (`files_valid: false` on live `/api/security/status`) until the user runs a sanctioned Level 3 baseline promotion/reset.
+- **Admin Firewall & Interactive Tray Checks Require Local Interactive Run:** Elevated `netsh advfirewall` rule creation and Win32 interactive tray minimize/audio hardware checks are documented for manual confirmation in `docs/MANUAL_TEST_RESULTS.md`.

@@ -24,6 +24,7 @@
     enabled: true,
     online_tts_enabled: true,
     wake_word_enabled: false,
+    continuous_mode: false,
     rate: 1.0,
     pitch: 1.0,
     volume: 1.0
@@ -36,6 +37,10 @@
   var currentAudioUrl = null;
   var ttsSessionGen = 0;
   var consecutiveEmptyWebSpeech = 0;
+  var liveTalkActive = false;
+  var activeSpeechRec = null;
+  var liveResumeTimer = null;
+  var wsSpeakInFlight = false;
 
   function unlockBrowserAudio() {
     if (audioUnlocked || !sharedAudioEl) return;
@@ -104,8 +109,13 @@
       title: "Evolution & System",
       desc: "Staged self-evolution diff viewer (not atomic) and rollback controls."
     },
-    settings: {
+    skills: {
       id: "07",
+      title: "Skills",
+      desc: "Installed CLI/Python capability packs, enable/disable, uninstall, and stats."
+    },
+    settings: {
+      id: "08",
       title: "Settings",
       desc: "Language, monitor selection, voice toggles, and memory purge."
     }
@@ -182,12 +192,25 @@
     }
   }
 
-  function showBanner(text) {
+  var activeBannerSource = null;
+
+  function showBanner(text, source) {
     var banner = $("hud-banner");
     var bannerText = $("hud-banner-text");
     if (!banner || !bannerText || !text) return;
+    activeBannerSource = source || null;
     bannerText.textContent = text;
     banner.classList.remove("hidden");
+  }
+
+  function hideBanner(source) {
+    if (source && activeBannerSource !== source) return;
+    var banner = $("hud-banner");
+    var bannerText = $("hud-banner-text");
+    if (!banner) return;
+    activeBannerSource = null;
+    if (bannerText) bannerText.textContent = "";
+    banner.classList.add("hidden");
   }
 
   function setCaption(text) {
@@ -206,12 +229,47 @@
     isThinking = Boolean(thinking);
     if ($("coreSubStatus")) {
       $("coreSubStatus").textContent = isThinking
-        ? "PROCESSING REQUEST..."
+        ? "THINKING · REPLYING..."
+        : liveTalkActive
+        ? "LIVE AGENT · LISTENING LOOP"
         : I18N.appSubtitle || "SPATIAL INTELLIGENCE CONSOLE";
+    }
+    var box = $("live-dialogue");
+    if (!box) return;
+    var existing = $("live-thinking-row");
+    if (isThinking) {
+      if (!existing) {
+        var row = document.createElement("div");
+        row.id = "live-thinking-row";
+        row.className = "live-turn thinking";
+        row.textContent = "SHADOW: soch raha hoon...";
+        box.appendChild(row);
+      }
+      box.scrollTop = box.scrollHeight;
+    } else if (existing) {
+      existing.remove();
     }
   }
 
+  function appendLiveTurn(role, text) {
+    var box = $("live-dialogue");
+    if (!box || !text) return;
+    var existingThinking = $("live-thinking-row");
+    if (existingThinking) existingThinking.remove();
+
+    var row = document.createElement("div");
+    row.className = "live-turn " + (role === "user" ? "user" : "shadow");
+    var prefix = role === "user" ? "Boss: " : "SHADOW: ";
+    row.textContent = prefix + text;
+    box.appendChild(row);
+    while (box.children.length > 8) {
+      box.firstChild.remove();
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
   function appendChat(role, text, meta) {
+    appendLiveTurn(role, text);
     var log = $("chat-log");
     if (!log) return;
 
@@ -236,6 +294,18 @@
       toolBadge.className = "tool-badge";
       toolBadge.textContent = "tool: " + meta.tool;
       left.appendChild(toolBadge);
+    }
+    if (meta && (meta.skill_name || meta.skill)) {
+      var skillChatBadge = document.createElement("span");
+      skillChatBadge.className = "tool-badge";
+      skillChatBadge.textContent = "⚡ skill: " + (meta.skill_name || meta.skill);
+      left.appendChild(skillChatBadge);
+    }
+    if (meta && meta.step_badge) {
+      var stepBadge = document.createElement("span");
+      stepBadge.className = "tool-badge";
+      stepBadge.textContent = meta.step_badge;
+      left.appendChild(stepBadge);
     }
 
     var copyBtn = document.createElement("button");
@@ -320,10 +390,14 @@
       showBanner(data.os_profile.banner || I18N.win10Banner);
     }
     if (data.ollama_installed === false) {
-      if ($("pill-provider")) $("pill-provider").textContent = "PROVIDER / TEXT-ONLY";
-      if ($("coreProviderLabel")) $("coreProviderLabel").textContent = "LOCAL TEXT";
-      if ($("conn-provider")) $("conn-provider").textContent = "TEXT-ONLY";
-      if ($("conn-provider-sub")) $("conn-provider-sub").textContent = "Ollama absent";
+      if (data.mode === "OFFLINE") {
+        if ($("pill-provider")) $("pill-provider").textContent = "PROVIDER / TEXT-ONLY";
+        if ($("coreProviderLabel")) $("coreProviderLabel").textContent = "LOCAL TEXT";
+        if ($("conn-provider")) $("conn-provider").textContent = "TEXT-ONLY";
+        if ($("conn-provider-sub")) $("conn-provider-sub").textContent = "Ollama absent (offline)";
+      } else {
+        if ($("conn-provider-sub")) $("conn-provider-sub").textContent = "Cloud + Voice Ready";
+      }
     }
     if (data.mode) {
       if ($("pill-mode")) $("pill-mode").textContent = "MODE / " + data.mode;
@@ -396,6 +470,70 @@
               .join("\n")
           : "Chain Mode active. No provider failovers recorded.";
       }
+      if ($("ai-plan-review-summary") && data.latest_plan_review) {
+        $("ai-plan-review-summary").textContent =
+          data.latest_plan_review.summary || "Plan Review: 0/10 · 0 warnings";
+        if ($("ai-plan-review-list")) {
+          var chks = data.latest_plan_review.checks || [];
+          $("ai-plan-review-list").textContent = chks.length
+            ? chks
+                .map(function (c) {
+                  return "Check " + c.check_num + " [" + c.status + "]: " + c.reason;
+                })
+                .join("\n")
+            : "No plan reviews recorded yet.";
+        }
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+
+  async function uninstallSkill(name) {
+    if (!window.confirm("Boss, Level 3 confirm: skill '" + name + "' uninstall karein?")) {
+      return;
+    }
+    try {
+      var res = await fetch("/api/skills/" + encodeURIComponent(name) + "/uninstall", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmed: true, level3_approved: true }),
+      });
+      var data = await res.json();
+      if ($("skills-action-msg")) {
+        $("skills-action-msg").textContent = res.ok
+          ? "Skill '" + name + "' uninstalled cleanly."
+          : String(data.detail || "Uninstall failed.");
+      }
+      refreshSkillsStatus();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  async function installSkillFromPanel() {
+    var pathInput = $("skill-install-path");
+    var pathVal = pathInput ? pathInput.value.trim() : "";
+    if (!pathVal) return;
+    if (!window.confirm("Boss, Level 3 confirm: install skill from '" + pathVal + "'?")) {
+      return;
+    }
+    try {
+      var res = await fetch("/api/skills/install", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: pathVal, confirmed: true, level3_approved: true }),
+      });
+      var data = await res.json();
+      if ($("skills-action-msg")) {
+        $("skills-action-msg").textContent = res.ok
+          ? "Installed skill '" + data.name + "' v" + data.version + "."
+          : String(data.detail || "Install failed.");
+      }
+      refreshSkillsStatus();
     } catch (_err) {
       // ignore
     }
@@ -425,6 +563,56 @@
         banner.classList.remove("hidden");
         updateTaskProgressUI(t0);
       }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+
+  async function uninstallSkill(name) {
+    if (!window.confirm("Boss, Level 3 confirm: skill '" + name + "' uninstall karein?")) {
+      return;
+    }
+    try {
+      var res = await fetch("/api/skills/" + encodeURIComponent(name) + "/uninstall", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmed: true, level3_approved: true }),
+      });
+      var data = await res.json();
+      if ($("skills-action-msg")) {
+        $("skills-action-msg").textContent = res.ok
+          ? "Skill '" + name + "' uninstalled cleanly."
+          : String(data.detail || "Uninstall failed.");
+      }
+      refreshSkillsStatus();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  async function installSkillFromPanel() {
+    var pathInput = $("skill-install-path");
+    var pathVal = pathInput ? pathInput.value.trim() : "";
+    if (!pathVal) return;
+    if (!window.confirm("Boss, Level 3 confirm: install skill from '" + pathVal + "'?")) {
+      return;
+    }
+    try {
+      var res = await fetch("/api/skills/install", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: pathVal, confirmed: true, level3_approved: true }),
+      });
+      var data = await res.json();
+      if ($("skills-action-msg")) {
+        $("skills-action-msg").textContent = res.ok
+          ? "Installed skill '" + data.name + "' v" + data.version + "."
+          : String(data.detail || "Install failed.");
+      }
+      refreshSkillsStatus();
     } catch (_err) {
       // ignore
     }
@@ -481,6 +669,56 @@
     }
   }
 
+
+  async function uninstallSkill(name) {
+    if (!window.confirm("Boss, Level 3 confirm: skill '" + name + "' uninstall karein?")) {
+      return;
+    }
+    try {
+      var res = await fetch("/api/skills/" + encodeURIComponent(name) + "/uninstall", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmed: true, level3_approved: true }),
+      });
+      var data = await res.json();
+      if ($("skills-action-msg")) {
+        $("skills-action-msg").textContent = res.ok
+          ? "Skill '" + name + "' uninstalled cleanly."
+          : String(data.detail || "Uninstall failed.");
+      }
+      refreshSkillsStatus();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  async function installSkillFromPanel() {
+    var pathInput = $("skill-install-path");
+    var pathVal = pathInput ? pathInput.value.trim() : "";
+    if (!pathVal) return;
+    if (!window.confirm("Boss, Level 3 confirm: install skill from '" + pathVal + "'?")) {
+      return;
+    }
+    try {
+      var res = await fetch("/api/skills/install", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: pathVal, confirmed: true, level3_approved: true }),
+      });
+      var data = await res.json();
+      if ($("skills-action-msg")) {
+        $("skills-action-msg").textContent = res.ok
+          ? "Installed skill '" + data.name + "' v" + data.version + "."
+          : String(data.detail || "Install failed.");
+      }
+      refreshSkillsStatus();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
   async function refreshSecurityStatus() {
     try {
       var res = await fetch("/api/security/status", { credentials: "same-origin" });
@@ -497,7 +735,9 @@
           : "Level 2/3 Actions: UNLOCKED";
       }
       if (data.tamper_locked && data.alert) {
-        showBanner(data.alert);
+        showBanner(data.alert, "tamper");
+      } else {
+        hideBanner("tamper");
       }
       if ($("sec-checksums") && data.protected_files) {
         var lines = Object.keys(data.protected_files).map(function (k) {
@@ -528,6 +768,56 @@
         });
         $("sec-cloud-history").textContent = logs.join("\n") || "No cloud uploads recorded.";
       }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+
+  async function uninstallSkill(name) {
+    if (!window.confirm("Boss, Level 3 confirm: skill '" + name + "' uninstall karein?")) {
+      return;
+    }
+    try {
+      var res = await fetch("/api/skills/" + encodeURIComponent(name) + "/uninstall", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmed: true, level3_approved: true }),
+      });
+      var data = await res.json();
+      if ($("skills-action-msg")) {
+        $("skills-action-msg").textContent = res.ok
+          ? "Skill '" + name + "' uninstalled cleanly."
+          : String(data.detail || "Uninstall failed.");
+      }
+      refreshSkillsStatus();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  async function installSkillFromPanel() {
+    var pathInput = $("skill-install-path");
+    var pathVal = pathInput ? pathInput.value.trim() : "";
+    if (!pathVal) return;
+    if (!window.confirm("Boss, Level 3 confirm: install skill from '" + pathVal + "'?")) {
+      return;
+    }
+    try {
+      var res = await fetch("/api/skills/install", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: pathVal, confirmed: true, level3_approved: true }),
+      });
+      var data = await res.json();
+      if ($("skills-action-msg")) {
+        $("skills-action-msg").textContent = res.ok
+          ? "Installed skill '" + data.name + "' v" + data.version + "."
+          : String(data.detail || "Install failed.");
+      }
+      refreshSkillsStatus();
     } catch (_err) {
       // ignore
     }
@@ -574,6 +864,155 @@
           $("evo-diff-viewer").textContent = "No staged rebuild awaiting Level 3 approval.";
         }
       }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  async function refreshSkillsStatus() {
+    try {
+      var res = await fetch("/api/skills", { credentials: "same-origin" });
+      if (!res.ok) return;
+      var data = await res.json();
+      var skills = data.skills || [];
+      var box = $("skills-list-box");
+      if (box) {
+        box.innerHTML = "";
+        if (!skills.length) {
+          box.innerHTML = '<p class="sub">No skills installed in workspace/skills/.</p>';
+        }
+        skills.forEach(function (sk) {
+          var row = document.createElement("div");
+          row.className = "data-line";
+          row.style.flexWrap = "wrap";
+          row.style.gap = "6px";
+
+          var label = document.createElement("span");
+          label.textContent =
+            sk.name +
+            " v" +
+            sk.version +
+            " [L" +
+            sk.level +
+            " · " +
+            (sk.enabled ? "ON" : "OFF") +
+            " · runs=" +
+            sk.use_count +
+            "]";
+
+          var actions = document.createElement("span");
+          actions.style.display = "flex";
+          actions.style.gap = "6px";
+
+          var toggleBtn = document.createElement("button");
+          toggleBtn.type = "button";
+          toggleBtn.className = "btn";
+          toggleBtn.textContent = sk.enabled ? "Disable" : "Enable";
+          toggleBtn.addEventListener("click", function () {
+            toggleSkill(sk.name, !sk.enabled);
+          });
+
+          var delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn amber";
+          delBtn.textContent = "Uninstall";
+          delBtn.addEventListener("click", function () {
+            uninstallSkill(sk.name);
+          });
+
+          actions.appendChild(toggleBtn);
+          actions.appendChild(delBtn);
+          row.appendChild(label);
+          row.appendChild(actions);
+          box.appendChild(row);
+        });
+      }
+      if ($("skills-stats-box")) {
+        $("skills-stats-box").textContent = skills.length
+          ? skills
+              .map(function (sk) {
+                return (
+                  sk.name +
+                  ": uses=" +
+                  sk.use_count +
+                  ", ok=" +
+                  sk.success_count +
+                  ", fail=" +
+                  sk.failure_count
+                );
+              })
+              .join("\n")
+          : "No skill usage recorded yet.";
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  async function toggleSkill(name, enabled) {
+    try {
+      var res = await fetch("/api/skills/" + encodeURIComponent(name) + "/disable", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: Boolean(enabled) }),
+      });
+      var data = await res.json();
+      if ($("skills-action-msg")) {
+        $("skills-action-msg").textContent = res.ok
+          ? "Skill '" + name + "' -> " + (enabled ? "enabled" : "disabled") + "."
+          : String(data.detail || "Toggle failed.");
+      }
+      refreshSkillsStatus();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  async function uninstallSkill(name) {
+    if (!window.confirm("Boss, Level 3 confirm: skill '" + name + "' uninstall karein?")) {
+      return;
+    }
+    try {
+      var res = await fetch("/api/skills/" + encodeURIComponent(name) + "/uninstall", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmed: true, level3_approved: true }),
+      });
+      var data = await res.json();
+      if ($("skills-action-msg")) {
+        $("skills-action-msg").textContent = res.ok
+          ? "Skill '" + name + "' uninstalled cleanly."
+          : String(data.detail || "Uninstall failed.");
+      }
+      refreshSkillsStatus();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  async function installSkillFromPanel() {
+    var pathInput = $("skill-install-path");
+    var pathVal = pathInput ? pathInput.value.trim() : "";
+    if (!pathVal) return;
+    if (!window.confirm("Boss, Level 3 confirm: install skill from '" + pathVal + "'?")) {
+      return;
+    }
+    try {
+      var res = await fetch("/api/skills/install", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: pathVal, confirmed: true, level3_approved: true }),
+      });
+      var data = await res.json();
+      if ($("skills-action-msg")) {
+        $("skills-action-msg").textContent = res.ok
+          ? "Installed skill '" + data.name + "' v" + data.version + "."
+          : String(data.detail || "Install failed.");
+      }
+      refreshSkillsStatus();
     } catch (_err) {
       // ignore
     }
@@ -646,9 +1085,28 @@
   async function sendCommand(rawText) {
     var text = (rawText || "").trim();
     if (!text) return false;
+    unlockBrowserAudio();
+    abortVoicePlayback(false);
     appendChat("user", text);
     logEvent("Command: " + text.slice(0, 40));
     setCoreThinking(true);
+
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        wsSpeakInFlight = Boolean(voiceSettings.enabled);
+        ws.send(
+          JSON.stringify({
+            type: "command",
+            text: text,
+            speak: wsSpeakInFlight
+          })
+        );
+        return true;
+      } catch (_wsErr) {
+        wsSpeakInFlight = false;
+      }
+    }
+
     try {
       var res = await fetch("/api/chat", {
         method: "POST",
@@ -676,10 +1134,19 @@
       if (data.hud_action) applyHudAction(data.hud_action);
       if (data.open_key_rotation_modal) switchTab("security");
       if (data.open_evolution_panel) switchTab("evolution");
+      if (data.open_storage_wipe_modal) {
+        switchTab("settings");
+        if ($("wipe-confirm-input")) $("wipe-confirm-input").focus();
+      }
+      if (data.storage) renderStorageBars(data.storage);
       if (typeof data.voice_enabled === "boolean") {
         applyVoiceEnabledState(data.voice_enabled);
       }
-      if (voiceSettings.enabled && reply) speakReplyText(reply);
+      if (voiceSettings.enabled && reply) {
+        speakReplyText(reply);
+      } else if (liveTalkActive) {
+        scheduleLiveResume();
+      }
       return true;
     } catch (_err) {
       setCaption("Boss, server se connection toot gaya.");
@@ -709,21 +1176,75 @@
           updateTelemetryUI(msg.data);
         } else if (msg.type === "hello") {
           applyStatusPayload(msg);
+        } else if (msg.type === "status") {
+          if (msg.state === "thinking") setCoreThinking(true);
+        } else if (msg.type === "reply_chunk" && msg.text) {
+          setCaption(msg.text);
+          var thRow = $("live-thinking-row");
+          if (thRow) thRow.textContent = "SHADOW: " + msg.text;
         } else if (msg.type === "reply") {
+          setCoreThinking(false);
           setCaption(msg.text);
           setFastPathIndicator(Boolean(msg.fast_path));
+          if (msg.provider) {
+            var pUpWs = String(msg.provider).toUpperCase();
+            if ($("pill-provider")) $("pill-provider").textContent = "PROVIDER / " + pUpWs;
+            if ($("coreProviderLabel")) $("coreProviderLabel").textContent = pUpWs;
+            if ($("conn-provider")) $("conn-provider").textContent = pUpWs;
+          }
           appendChat("shadow", msg.text, msg);
+          logEvent((msg.fast_path ? "⚡ " : "") + "Reply via " + (msg.provider || "ws"));
           if (msg.hud_action) applyHudAction(msg.hud_action);
           if (msg.open_key_rotation_modal) switchTab("security");
           if (msg.open_evolution_panel) switchTab("evolution");
+          if (msg.open_storage_wipe_modal) {
+            switchTab("settings");
+            if ($("wipe-confirm-input")) $("wipe-confirm-input").focus();
+          }
+          if (msg.storage) renderStorageBars(msg.storage);
           if (typeof msg.voice_enabled === "boolean") {
             applyVoiceEnabledState(msg.voice_enabled);
           }
-          if (voiceSettings.enabled && msg.text) speakReplyText(msg.text);
+          var alreadySpoken = Boolean(msg.streamed_tts) || wsSpeakInFlight;
+          wsSpeakInFlight = false;
+          if (voiceSettings.enabled && msg.text) {
+            if (!alreadySpoken) {
+              speakReplyText(msg.text);
+            }
+          } else if (liveTalkActive) {
+            scheduleLiveResume();
+          }
+        } else if (msg.type === "STORAGE_WARN" && msg.data) {
+          var warnMsg = msg.data.warning_message || "Boss, SHADOW storage >80% cap par hai. Cleanup chalao?";
+          showBanner(warnMsg, "storage");
+          logEvent("STORAGE_WARN (" + (msg.data.usage_percent || 80) + "%)");
         } else if (msg.type === "tts_chunk") {
           handleIncomingTTSChunk(msg);
         } else if (msg.type === "barge_in_ack") {
           setBargeInState(false);
+        } else if (
+          msg.type === "PLAN_STEP_START" ||
+          msg.type === "PLAN_STEP_VERIFIED" ||
+          msg.type === "PLAN_STEP_FAILED"
+        ) {
+          var stepLabel = msg.step_index ? "Step " + msg.step_index : "Step";
+          var stateTag =
+            msg.type === "PLAN_STEP_START"
+              ? "START"
+              : msg.type === "PLAN_STEP_VERIFIED"
+                ? "VERIFIED"
+                : "FAILED";
+          var stepText = msg.detail || msg.title || stateTag;
+          if (msg.type === "PLAN_STEP_START" && Array.isArray(msg.plan) && msg.plan.length) {
+            var numbered = msg.plan.map(function (p, i) {
+              return (i + 1) + ") " + p;
+            });
+            stepText = "Plan: " + numbered.join(" ") + "\n" + stepText;
+          }
+          appendChat("shadow", stepText, {
+            provider: "execution-loop",
+            step_badge: stepLabel + " · " + stateTag,
+          });
         }
       } catch (_err) {
         // Ignore malformed frame
@@ -1127,9 +1648,11 @@
     if (target === "ai") refreshAIStatus();
     if (target === "security") refreshSecurityStatus();
     if (target === "evolution") refreshEvolutionStatus();
+    if (target === "skills") refreshSkillsStatus();
     if (target === "settings") {
       refreshMonitors();
       refreshVoiceStatus();
+      refreshStorageStatus();
     }
   }
 
@@ -1148,6 +1671,11 @@
       } else {
         $("conn-voice-state").textContent = voiceSettings.online_tts_enabled ? "EDGE-TTS READY" : "SAPI5 LOCAL";
       }
+    }
+    if (voiceSpeaking && liveTalkActive) {
+      startBargeInMicMonitor();
+    } else {
+      stopBargeInMicMonitor();
     }
   }
 
@@ -1198,9 +1726,22 @@
     }).catch(function () {});
   }
 
+  function scheduleLiveResume() {
+    clearTimeout(liveResumeTimer);
+    if (!liveTalkActive) return;
+    liveResumeTimer = setTimeout(function () {
+      if (liveTalkActive && !voiceSpeaking && !isThinking) {
+        startVoiceCapture(true);
+      }
+    }, 380);
+  }
+
   function playNextTTSChunk() {
     if (currentAudio || !ttsQueue.length) {
-      if (!ttsQueue.length && !currentAudio) setBargeInState(false);
+      if (!ttsQueue.length && !currentAudio) {
+        setBargeInState(false);
+        if (liveTalkActive && !isThinking) scheduleLiveResume();
+      }
       return;
     }
     var nextItem = ttsQueue.shift();
@@ -1252,7 +1793,12 @@
       if ($("voice-status-line")) $("voice-status-line").textContent = chunk.notice;
       setCaption(chunk.notice);
     }
-    if (!chunk.ok || !chunk.audio_b64 || !voiceSettings.enabled) return;
+    if (!chunk.ok || !chunk.audio_b64 || !voiceSettings.enabled) {
+      if (!voiceSpeaking && !ttsQueue.length && liveTalkActive && !isThinking) {
+        scheduleLiveResume();
+      }
+      return;
+    }
     ttsQueue.push({
       clientGen: ttsSessionGen,
       engine: chunk.engine,
@@ -1307,6 +1853,7 @@
         enabled: Boolean(data.enabled),
         online_tts_enabled: Boolean(data.online_tts_enabled),
         wake_word_enabled: Boolean(data.wake_word_enabled),
+        continuous_mode: Boolean(data.continuous_mode),
         rate: Number(data.rate) || 1.0,
         pitch: Number(data.pitch) || 1.0,
         volume: typeof data.volume === "number" ? data.volume : 1.0
@@ -1314,6 +1861,7 @@
       if ($("set-voice-toggle")) $("set-voice-toggle").checked = voiceSettings.enabled;
       if ($("set-online-tts-toggle")) $("set-online-tts-toggle").checked = voiceSettings.online_tts_enabled;
       if ($("set-wake-toggle")) $("set-wake-toggle").checked = voiceSettings.wake_word_enabled;
+      if ($("set-continuous-toggle")) $("set-continuous-toggle").checked = voiceSettings.continuous_mode;
       if ($("set-voice-rate")) $("set-voice-rate").value = String(voiceSettings.rate);
       if ($("set-voice-pitch")) $("set-voice-pitch").value = String(voiceSettings.pitch);
       if ($("set-voice-volume")) $("set-voice-volume").value = String(voiceSettings.volume);
@@ -1328,15 +1876,22 @@
         $("voice-status-line").textContent =
           "TTS: " + String(data.tts_active_engine || "sapi5").toUpperCase() + " | " + voskState + " | " + micState + sapiNote;
       }
+      if (voiceSettings.continuous_mode && !liveTalkActive) {
+        setLiveTalkMode(true, false);
+      }
       setBargeInState(voiceSpeaking);
     } catch (_e) {}
   }
 
   async function saveVoiceSettings() {
+    var contChecked = $("set-continuous-toggle")
+      ? Boolean($("set-continuous-toggle").checked)
+      : voiceSettings.continuous_mode;
     var payload = {
       enabled: $("set-voice-toggle") ? Boolean($("set-voice-toggle").checked) : voiceSettings.enabled,
       online_tts_enabled: $("set-online-tts-toggle") ? Boolean($("set-online-tts-toggle").checked) : voiceSettings.online_tts_enabled,
       wake_word_enabled: $("set-wake-toggle") ? Boolean($("set-wake-toggle").checked) : voiceSettings.wake_word_enabled,
+      continuous_mode: contChecked,
       rate: $("set-voice-rate") ? Number($("set-voice-rate").value) : voiceSettings.rate,
       pitch: $("set-voice-pitch") ? Number($("set-voice-pitch").value) : voiceSettings.pitch,
       volume: $("set-voice-volume") ? Number($("set-voice-volume").value) : voiceSettings.volume
@@ -1351,6 +1906,7 @@
       if (res.ok) {
         if ($("settings-msg")) $("settings-msg").textContent = I18N.voiceSaved || "Boss, voice settings save ho gayi.";
         await refreshVoiceStatus();
+        if (contChecked !== liveTalkActive) setLiveTalkMode(contChecked, false);
       }
     } catch (_e) {}
   }
@@ -1364,89 +1920,272 @@
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          duration_seconds: 4.5,
+          duration_seconds: 5.5,
           language: ($("set-language") && $("set-language").value) || null
         })
       });
       var data = await res.json();
       if (data.notice) setCaption(data.notice);
-      if (data.ok && data.transcript && input) {
-        input.value = data.transcript;
+      if (data.engine === "vosk-missing" || data.engine === "mic-unavailable") {
+        var canWebSpeech = Boolean(global.SpeechRecognition || global.webkitSpeechRecognition) && navigator.onLine;
+        if (liveTalkActive && canWebSpeech && data.engine === "vosk-missing") {
+          scheduleLiveResume();
+        } else if (liveTalkActive) {
+          setLiveTalkMode(false, false);
+        }
+        return;
+      }
+      if (data.ok && data.transcript) {
+        if (input) input.value = data.transcript;
         sendCommand(data.transcript);
+      } else if (liveTalkActive && !voiceSpeaking && !isThinking) {
+        scheduleLiveResume();
       }
     } catch (_e) {
       setCaption(I18N.voicePendingNotice || "Boss, text input use karo.");
+      if (liveTalkActive) setLiveTalkMode(false, false);
     } finally {
       if (btn) btn.textContent = (I18N.voiceBtnLabel || "Mic").toUpperCase();
     }
   }
 
-  function initVoiceInputButton() {
+  var bargeMonitorStream = null;
+  var bargeMonitorCtx = null;
+  var bargeMonitorTimer = null;
+
+  function stopBargeInMicMonitor() {
+    if (bargeMonitorTimer) {
+      clearInterval(bargeMonitorTimer);
+      bargeMonitorTimer = null;
+    }
+    if (bargeMonitorStream) {
+      try {
+        bargeMonitorStream.getTracks().forEach(function (t) { t.stop(); });
+      } catch (_e) {}
+      bargeMonitorStream = null;
+    }
+    if (bargeMonitorCtx) {
+      try { bargeMonitorCtx.close(); } catch (_e) {}
+      bargeMonitorCtx = null;
+    }
+  }
+
+  function startBargeInMicMonitor() {
+    if (!liveTalkActive || !voiceSpeaking || bargeMonitorTimer) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    var AudioCtx = global.AudioContext || global.webkitAudioContext;
+    if (!AudioCtx) return;
+
+    navigator.mediaDevices
+      .getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+      .then(function (stream) {
+        if (!liveTalkActive || !voiceSpeaking) {
+          stream.getTracks().forEach(function (t) { t.stop(); });
+          return;
+        }
+        bargeMonitorStream = stream;
+        var ctx = new AudioCtx();
+        bargeMonitorCtx = ctx;
+        var src = ctx.createMediaStreamSource(stream);
+        var analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        src.connect(analyser);
+        var buf = new Uint8Array(analyser.fftSize);
+        var loudHits = 0;
+
+        bargeMonitorTimer = setInterval(function () {
+          if (!liveTalkActive || !voiceSpeaking) {
+            stopBargeInMicMonitor();
+            return;
+          }
+          analyser.getByteTimeDomainData(buf);
+          var sumSq = 0;
+          for (var i = 0; i < buf.length; i++) {
+            var v = (buf[i] - 128) / 128;
+            sumSq += v * v;
+          }
+          var rms = Math.sqrt(sumSq / buf.length);
+          if (rms > 0.085) {
+            loudHits += 1;
+            if (loudHits >= 3) {
+              stopBargeInMicMonitor();
+              logEvent("Voice barge-in detected");
+              abortVoicePlayback(true);
+              startVoiceCapture(true);
+            }
+          } else {
+            loudHits = 0;
+          }
+        }, 70);
+      })
+      .catch(function () {});
+  }
+
+  function setLiveTalkMode(enable, persist) {
+    liveTalkActive = Boolean(enable);
+    voiceSettings.continuous_mode = liveTalkActive;
+    clearTimeout(liveResumeTimer);
+    if ($("set-continuous-toggle")) $("set-continuous-toggle").checked = liveTalkActive;
+    var liveBtn = $("btn-live-talk");
+    if (liveBtn) {
+      liveBtn.setAttribute("aria-pressed", String(liveTalkActive));
+      liveBtn.textContent = liveTalkActive ? "LIVE TALK: ON" : "LIVE TALK: OFF";
+    }
+    if ($("cmd-channel-badge")) {
+      $("cmd-channel-badge").textContent = liveTalkActive ? "LIVE AGENT" : "READY";
+    }
+    if (persist !== false) {
+      fetch("/api/voice/settings", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ continuous_mode: liveTalkActive })
+      }).catch(function () {});
+    }
+    if (!liveTalkActive) {
+      stopBargeInMicMonitor();
+      if (activeSpeechRec) {
+        try { activeSpeechRec.abort(); } catch (_e) {}
+        activeSpeechRec = null;
+      }
+      if ($("btn-voice-input")) {
+        $("btn-voice-input").textContent = (I18N.voiceBtnLabel || "Mic").toUpperCase();
+      }
+      setCoreThinking(isThinking);
+      return;
+    }
+    unlockBrowserAudio();
+    logEvent("Live Agent conversation mode enabled");
+    setCaption("Boss, Live Agent active hai — main sun raha hoon, boliye...");
+    if (!voiceSpeaking && !isThinking) {
+      startVoiceCapture(true);
+    }
+  }
+
+  function startVoiceCapture(fromLiveLoop) {
     var btn = $("btn-voice-input");
     var input = $("cmd-input");
+    if (voiceSpeaking) {
+      abortVoicePlayback(true);
+    }
+    var langVal = ($("set-language") && $("set-language").value) || "hinglish";
+    if (langVal === "urdu" && (!voiceCapabilities || !voiceCapabilities.urdu_voice_ready)) {
+      setCaption(I18N.voiceUrduNotice || "Boss, Urdu voice ke liye model install nahi hai. Urdu text input use karo.");
+      if (liveTalkActive) setLiveTalkMode(false);
+      return;
+    }
+    if (activeSpeechRec) {
+      try { activeSpeechRec.abort(); } catch (_e) {}
+      activeSpeechRec = null;
+    }
+    var SpeechRec = global.SpeechRecognition || global.webkitSpeechRecognition;
+    if (!SpeechRec || !navigator.onLine || consecutiveEmptyWebSpeech >= 3) {
+      consecutiveEmptyWebSpeech = 0;
+      runOfflineSTT(btn, input);
+      return;
+    }
+    try {
+      var rec = new SpeechRec();
+      activeSpeechRec = rec;
+      rec.lang = langVal === "english" ? "en-IN" : "hi-IN";
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+      if (btn) btn.textContent = "LISTENING";
+      var gotFinal = false;
+      var lastInterim = "";
+      rec.onresult = function (evt) {
+        var finalTxt = "";
+        var interimTxt = "";
+        for (var i = evt.resultIndex || 0; i < evt.results.length; i++) {
+          var piece = evt.results[i] && evt.results[i][0] ? String(evt.results[i][0].transcript || "") : "";
+          if (evt.results[i].isFinal) finalTxt += piece;
+          else interimTxt += piece;
+        }
+        if (interimTxt.trim()) {
+          lastInterim = interimTxt.trim();
+          if (input) input.value = lastInterim;
+          setCaption("Sun raha hoon: " + lastInterim);
+        }
+        if (finalTxt.trim()) {
+          gotFinal = true;
+          consecutiveEmptyWebSpeech = 0;
+          var clean = finalTxt.trim();
+          if (input) input.value = clean;
+          sendCommand(clean);
+        }
+      };
+      rec.onerror = function (evt) {
+        activeSpeechRec = null;
+        if (evt && evt.error === "no-speech" && liveTalkActive) {
+          scheduleLiveResume();
+          return;
+        }
+        consecutiveEmptyWebSpeech += 1;
+        runOfflineSTT(btn, input);
+      };
+      rec.onend = function () {
+        activeSpeechRec = null;
+        if (btn) btn.textContent = (I18N.voiceBtnLabel || "Mic").toUpperCase();
+        if (!gotFinal && lastInterim) {
+          gotFinal = true;
+          consecutiveEmptyWebSpeech = 0;
+          if (input) input.value = lastInterim;
+          sendCommand(lastInterim);
+          return;
+        }
+        if (!gotFinal) {
+          consecutiveEmptyWebSpeech += 1;
+          if (consecutiveEmptyWebSpeech >= 3) {
+            setCaption("Boss, Web Speech 3 baar khali raha — offline Vosk try kar raha hoon.");
+            runOfflineSTT(btn, input);
+          } else if (fromLiveLoop && liveTalkActive && !voiceSpeaking && !isThinking) {
+            scheduleLiveResume();
+          }
+        }
+      };
+      rec.start();
+    } catch (_e) {
+      activeSpeechRec = null;
+      if (btn) btn.textContent = (I18N.voiceBtnLabel || "Mic").toUpperCase();
+      runOfflineSTT(btn, input);
+    }
+  }
+
+  function initVoiceInputButton() {
+    var btn = $("btn-voice-input");
+    var liveBtn = $("btn-live-talk");
     var bargeBtn = $("btn-barge-in");
     if (bargeBtn) {
       bargeBtn.addEventListener("click", function () {
         abortVoicePlayback(true);
         logEvent("Voice playback aborted (barge-in)");
+        if (liveTalkActive) scheduleLiveResume();
+      });
+    }
+    if (liveBtn) {
+      liveBtn.addEventListener("click", function () {
+        setLiveTalkMode(!liveTalkActive);
       });
     }
     if (!btn) return;
     btn.addEventListener("click", function () {
-      // Barge-in: clicking Mic during TTS playback aborts audio immediately
-      if (voiceSpeaking) {
-        abortVoicePlayback(true);
-      }
-      var langVal = ($("set-language") && $("set-language").value) || "hinglish";
-      if (langVal === "urdu" && (!voiceCapabilities || !voiceCapabilities.urdu_voice_ready)) {
-        setCaption(I18N.voiceUrduNotice || "Boss, Urdu voice ke liye model install nahi hai. Urdu text input use karo.");
-        return;
-      }
-      var SpeechRec = global.SpeechRecognition || global.webkitSpeechRecognition;
-      if (!SpeechRec || !navigator.onLine || consecutiveEmptyWebSpeech >= 3) {
-        consecutiveEmptyWebSpeech = 0;
-        runOfflineSTT(btn, input);
-        return;
-      }
-      try {
-        var rec = new SpeechRec();
-        rec.lang = langVal === "english" ? "en-IN" : "hi-IN";
-        rec.interimResults = false;
-        rec.maxAlternatives = 1;
-        btn.textContent = "LISTENING";
-        var gotResult = false;
-        rec.onresult = function (evt) {
-          var transcript =
-            evt.results && evt.results[0] && evt.results[0][0]
-              ? String(evt.results[0][0].transcript || "").trim()
-              : "";
-          if (transcript) {
-            gotResult = true;
-            consecutiveEmptyWebSpeech = 0;
-            if (input) input.value = transcript;
-            sendCommand(transcript);
-          }
-        };
-        rec.onerror = function () {
-          consecutiveEmptyWebSpeech += 1;
-          runOfflineSTT(btn, input);
-        };
-        rec.onend = function () {
-          btn.textContent = (I18N.voiceBtnLabel || "Mic").toUpperCase();
-          if (!gotResult) {
-            consecutiveEmptyWebSpeech += 1;
-            if (consecutiveEmptyWebSpeech >= 3) {
-              setCaption("Boss, Web Speech 3 baar khali raha — offline Vosk try kar raha hoon.");
-              runOfflineSTT(btn, input);
-            }
-          }
-        };
-        rec.start();
-      } catch (_e) {
-        btn.textContent = (I18N.voiceBtnLabel || "Mic").toUpperCase();
-        runOfflineSTT(btn, input);
-      }
+      startVoiceCapture(false);
     });
+  }
+
+  async function loadChatHistory() {
+    try {
+      var res = await fetch("/api/chat/history?limit=10", { credentials: "same-origin" });
+      if (!res.ok) return;
+      var data = await res.json();
+      if (data.ok && Array.isArray(data.turns)) {
+        data.turns.forEach(function (t) {
+          appendChat(t.role === "user" ? "user" : "shadow", t.content || "", {
+            provider: "history"
+          });
+        });
+      }
+    } catch (_e) {}
   }
 
   function initUI() {
@@ -1637,6 +2376,25 @@
       });
     }
 
+    if ($("btn-storage-refresh")) $("btn-storage-refresh").addEventListener("click", refreshStorageStatus);
+    if ($("btn-cleanup-safe")) {
+      $("btn-cleanup-safe").addEventListener("click", function () { runStorageCleanup("all"); });
+    }
+    if ($("btn-cleanup-backups")) {
+      $("btn-cleanup-backups").addEventListener("click", function () { runStorageCleanup("backups"); });
+    }
+    if ($("btn-cleanup-screenshots")) {
+      $("btn-cleanup-screenshots").addEventListener("click", function () { runStorageCleanup("screenshots"); });
+    }
+    if ($("btn-cleanup-wipe")) $("btn-cleanup-wipe").addEventListener("click", runLevel3Wipe);
+
+    if ($("btn-skill-install")) {
+      $("btn-skill-install").addEventListener("click", installSkillFromPanel);
+    }
+    if ($("btn-skill-refresh")) {
+      $("btn-skill-refresh").addEventListener("click", refreshSkillsStatus);
+    }
+
     initVoiceInputButton();
 
     document.addEventListener("keydown", function (evt) {
@@ -1657,6 +2415,137 @@
     });
   }
 
+  function renderStorageBars(usage) {
+    var box = $("storage-bars-box");
+    var summaryEl = $("storage-summary-line");
+    if (!usage) return;
+    if (summaryEl) {
+      summaryEl.textContent =
+        (usage.total_human || "0 B") +
+        " / " +
+        (usage.total_cap_human || "5.00 GB") +
+        " (" +
+        (usage.usage_percent || 0) +
+        "%)";
+    }
+    if (!box) return;
+    box.innerHTML = "";
+    var totalBase = Math.max(1, Number(usage.total_cap_bytes) || 1);
+    var cats = usage.by_category || {};
+    var catsHuman = usage.by_category_human || {};
+    var rows = [
+      ["SHADOW Total", Number(usage.total_bytes) || 0, usage.total_human || "0 B"],
+      ["Database", Number(cats.db) || 0, catsHuman.db || "0 B"],
+      ["Logs", Number(cats.logs) || 0, catsHuman.logs || "0 B"],
+      ["Backups", Number(cats.backups) || 0, catsHuman.backups || "0 B"],
+      ["Skills", Number(cats.skills) || 0, catsHuman.skills || "0 B"],
+      ["Screenshots", Number(cats.screenshots) || 0, catsHuman.screenshots || "0 B"],
+      ["Temp (.tmp)", Number(cats.temp) || 0, catsHuman.temp || "0 B"],
+      ["Cache", Number(cats.cache) || 0, catsHuman.cache || "0 B"]
+    ];
+    rows.forEach(function (entry) {
+      var wrap = document.createElement("div");
+      wrap.className = "instrument";
+      wrap.style.margin = "2px 0";
+      var row = document.createElement("div");
+      row.className = "row";
+      var labelSpan = document.createElement("span");
+      labelSpan.textContent = entry[0];
+      var valB = document.createElement("b");
+      valB.textContent = entry[2];
+      row.appendChild(labelSpan);
+      row.appendChild(valB);
+      var track = document.createElement("div");
+      track.className = "track";
+      var bar = document.createElement("i");
+      var pct = Math.min(100, Math.max(entry[1] > 0 ? 2 : 0, Math.round((entry[1] / totalBase) * 100)));
+      bar.style.width = pct + "%";
+      if (usage.blocked_non_essential && entry[0] === "SHADOW Total") {
+        bar.style.background = "var(--danger)";
+      } else if (usage.warn && entry[0] === "SHADOW Total") {
+        bar.style.background = "var(--amber)";
+      }
+      track.appendChild(bar);
+      wrap.appendChild(row);
+      wrap.appendChild(track);
+      box.appendChild(wrap);
+    });
+    var ollamaLine = document.createElement("p");
+    ollamaLine.className = "sub";
+    ollamaLine.style.margin = "4px 0 0";
+    ollamaLine.textContent = "Ollama Model Cache (read-only): " + (usage.ollama_cache_human || "0 B");
+    box.appendChild(ollamaLine);
+  }
+
+  async function refreshStorageStatus() {
+    try {
+      var res = await fetch("/api/storage", { credentials: "same-origin" });
+      if (!res.ok) return;
+      var data = await res.json();
+      if (data.usage) renderStorageBars(data.usage);
+      if (data.caps && data.caps.warn && data.caps.warning_message) {
+        showBanner(data.caps.warning_message, "storage");
+      } else {
+        hideBanner("storage");
+      }
+    } catch (_e) {}
+  }
+
+  async function runStorageCleanup(target) {
+    if ($("storage-action-msg")) $("storage-action-msg").textContent = "Cleanup chal raha hai...";
+    try {
+      var res = await fetch("/api/cleanup", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: target || "all" })
+      });
+      var data = await res.json();
+      if (data.usage) renderStorageBars(data.usage);
+      if ($("storage-action-msg")) {
+        var r = data.result || {};
+        $("storage-action-msg").textContent =
+          "Cleanup complete: " + (r.items_removed || 0) + " items removed (" + (r.freed_human || (r.freed_bytes || 0) + " B") + " freed).";
+      }
+      refreshStorageStatus();
+    } catch (_e) {
+      if ($("storage-action-msg")) $("storage-action-msg").textContent = "Cleanup failed.";
+    }
+  }
+
+  async function runLevel3Wipe() {
+    var inp = $("wipe-confirm-input");
+    var txt = inp ? inp.value.trim() : "";
+    if (txt !== "CONFIRM WIPE") {
+      if ($("storage-action-msg")) {
+        $("storage-action-msg").textContent = "Boss, exact 'CONFIRM WIPE' type karo Level 3 wipe ke liye.";
+      }
+      return;
+    }
+    try {
+      var res = await fetch("/api/cleanup/wipe", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmation: txt, level3_approved: true })
+      });
+      var data = await res.json();
+      if (inp) inp.value = "";
+      if (!res.ok) {
+        if ($("storage-action-msg")) $("storage-action-msg").textContent = data.detail || "Wipe rejected.";
+        return;
+      }
+      if (data.usage) renderStorageBars(data.usage);
+      if ($("storage-action-msg")) {
+        $("storage-action-msg").textContent =
+          "Boss, Level 3 wipe complete (" + ((data.result && data.result.freed_human) || "done") + "). Ledger, active tasks aur skills safe hain.";
+      }
+      refreshStorageStatus();
+    } catch (_e) {
+      if ($("storage-action-msg")) $("storage-action-msg").textContent = "Level 3 wipe request failed.";
+    }
+  }
+
   document.addEventListener("pointerdown", unlockBrowserAudio, { once: true });
   document.addEventListener("keydown", unlockBrowserAudio, { once: true });
   document.addEventListener("DOMContentLoaded", function () {
@@ -1672,8 +2561,11 @@
     refreshAIStatus();
     refreshSecurityStatus();
     refreshEvolutionStatus();
+    refreshSkillsStatus();
     refreshRecoverableTasks();
     refreshVoiceStatus();
+    refreshStorageStatus();
+    loadChatHistory();
     connectWebSocket();
     telemetryTimer = setInterval(refreshStatus, 3000);
   });

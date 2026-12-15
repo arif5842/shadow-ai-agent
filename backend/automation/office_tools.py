@@ -6,9 +6,6 @@ import math
 from pathlib import Path
 from typing import Any
 
-import openpyxl
-import pandas as pd
-
 from backend.automation.pc_controller import PCController
 
 
@@ -46,6 +43,9 @@ class OfficeTools:
         if ext not in {".csv", ".xlsx", ".xlsm"}:
             raise ValueError(f"Unsupported spreadsheet extension {ext!r}; use .csv or .xlsx.")
 
+        # Lazy-import pandas/openpyxl so server startup & idle RAM stay lean on 8 GB PCs.
+        import pandas as pd
+
         if op == "inspect":
             if ext == ".csv":
                 df = pd.read_csv(src, nrows=20)
@@ -57,6 +57,8 @@ class OfficeTools:
                     "preview_rows": len(df),
                     "head": _json_safe(df.head(5).to_dict(orient="records")),
                 }
+            import openpyxl
+
             wb = openpyxl.load_workbook(src, read_only=True, data_only=True)
             try:
                 sheets = list(wb.sheetnames)

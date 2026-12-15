@@ -26,6 +26,17 @@ logger = get_logger("shadow.ledger")
 KEYRING_SERVICE = "SHADOW_INTERNAL"
 KEYRING_LEDGER_USER = "ledger_hmac_key"
 
+SKILL_EVENT_TYPES = frozenset(
+    {"SKILL_INSTALLED", "SKILL_EXECUTED", "SKILL_FAILED", "SKILL_UNINSTALLED"}
+)
+STORAGE_EVENT_TYPES = frozenset({"STORAGE_FULL_WARN", "CLEANUP_RUN"})
+_BLOCKED_SKILL_LOG_KEYS = frozenset(
+    {"script", "code", "source", "source_code", "entrypoint_content", "script_content"}
+)
+_BLOCKED_STORAGE_LOG_KEYS = frozenset(
+    {"content", "file_content", "file_contents", "diff_blob", "raw_text", "body", "bytes", "payload"}
+)
+
 PROTECTED_FILES: tuple[str, ...] = (
     "server.py",
     "backend/security/security_manager.py",
@@ -182,6 +193,40 @@ class SecurityLedger:
                 (next_index, ts, action_type, target_module, payload_hash, prev_hash, sig),
             )
             return next_index
+
+    def log_skill_event(
+        self,
+        action_type: str,
+        skill_name: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> int:
+        """Append a skill lifecycle ledger block (never storing script contents)."""
+        act = str(action_type).upper().strip()
+        if act not in SKILL_EVENT_TYPES:
+            raise ValueError(f"Unsupported skill ledger event: {action_type!r}")
+        safe_meta = {
+            str(k): v
+            for k, v in (metadata or {}).items()
+            if str(k).lower() not in _BLOCKED_SKILL_LOG_KEYS
+        }
+        return self.log_event(act, f"skill:{skill_name}", safe_meta)
+
+    def log_storage_event(
+        self,
+        action_type: str,
+        target_module: str = "storage_manager.py",
+        metadata: dict[str, Any] | None = None,
+    ) -> int:
+        """Append STORAGE_FULL_WARN or CLEANUP_RUN ledger block (never logging file contents)."""
+        act = str(action_type).upper().strip()
+        if act not in STORAGE_EVENT_TYPES:
+            raise ValueError(f"Unsupported storage ledger event: {action_type!r}")
+        safe_meta = {
+            str(k): v
+            for k, v in (metadata or {}).items()
+            if str(k).lower() not in _BLOCKED_STORAGE_LOG_KEYS
+        }
+        return self.log_event(act, target_module, safe_meta)
 
     def _read_meta(self) -> dict[str, Any]:
         if not self._meta_path.exists():

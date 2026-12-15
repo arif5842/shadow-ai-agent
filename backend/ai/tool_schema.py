@@ -10,8 +10,9 @@ from typing import Any
 import jsonschema
 
 TOOL_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
+SKILL_TOOL_NAME_PATTERN = re.compile(r"^skill__[a-z0-9_-]{2,40}$")
 REACT_TOOL_ATTR_PATTERN = re.compile(
-    r'<tool\s+name=["\']([a-z][a-z0-9_]{1,48})["\']\s*>(.*?)</tool>',
+    r'<tool\s+name=["\']([a-z][a-z0-9_-]{1,48})["\']\s*>(.*?)</tool>',
     re.DOTALL,
 )
 REACT_TOOL_BODY_PATTERN = re.compile(r"<tool>(.*?)</tool>", re.DOTALL)
@@ -240,8 +241,30 @@ def format_react_catalog() -> str:
     return "\n".join(lines)
 
 
+def register_dynamic_tool_schema(
+    name: str,
+    description: str,
+    parameters: dict[str, Any],
+) -> None:
+    """Register or update a dynamic skill__<name> JSON Schema in TOOL_SCHEMAS."""
+    valid_name = _validate_tool_name(name)
+    TOOL_SCHEMAS[valid_name] = {
+        "description": str(description or f"Installed skill {valid_name}"),
+        "parameters": dict(parameters or {"type": "object", "properties": {}}),
+    }
+
+
+def unregister_dynamic_tool_schema(name: str) -> None:
+    """Remove a dynamic skill tool schema when disabled or uninstalled."""
+    if name.startswith("skill__"):
+        TOOL_SCHEMAS.pop(name, None)
+
+
 def _validate_tool_name(tool_name: str) -> str:
-    if not isinstance(tool_name, str) or not TOOL_NAME_PATTERN.fullmatch(tool_name):
+    if not isinstance(tool_name, str) or not (
+        TOOL_NAME_PATTERN.fullmatch(tool_name)
+        or SKILL_TOOL_NAME_PATTERN.fullmatch(tool_name)
+    ):
         raise ToolValidationError(
             "gate1",
             str(tool_name),

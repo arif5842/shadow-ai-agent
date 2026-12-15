@@ -96,6 +96,109 @@ class BudgetManager:
         if used >= cap or (estimated_tokens > 0 and used + estimated_tokens > cap):
             raise BudgetExceededError(provider, used, cap)
 
+    def is_near_cap(
+        self,
+        provider: str,
+        estimated_tokens: int = 1500,
+        near_cap_ratio: float = 0.90,
+    ) -> bool:
+        """Return True when provider is at/near daily cap or lacks headroom for estimated_tokens."""
+        cap = self.get_cap(provider)
+        if cap is None or cap <= 0:
+            return False
+        used = self.get_usage_today(provider)
+        remaining = max(0, cap - used)
+        return (used / float(cap)) >= near_cap_ratio or remaining < max(0, int(estimated_tokens))
+
+    def assess_plan_review_budget(
+        self,
+        providers: list[str] | tuple[str, ...],
+        estimated_tokens_per_check: int = 1500,
+        num_llm_checks: int = 3,
+        near_cap_ratio: float = 0.90,
+    ) -> dict[str, Any]:
+        """Determine whether cloud LLM plan-review checks fit daily token caps.
+
+        Returns usable providers, any near-cap providers, deterministic_only flag,
+        and a HUD warning when daily token budget is near-hit or exhausted.
+        """
+        usable: list[str] = []
+        uncapped: list[str] = []
+        near_cap: list[str] = []
+        seen: set[str] = set()
+        cloud_checked = 0
+        per_check = max(1, int(estimated_tokens_per_check))
+        slots_needed = max(1, int(num_llm_checks))
+
+        for raw in providers:
+            prov = str(raw).lower().strip()
+            if not prov or prov in seen:
+                continue
+            seen.add(prov)
+            if self.get_cap(prov) is None:
+                uncapped.append(prov)
+                continue
+            cloud_checked += 1
+            if self.is_near_cap(
+                prov,
+                estimated_tokens=per_check,
+                near_cap_ratio=near_cap_ratio,
+            ):
+                near_cap.append(prov)
+            else:
+                usable.append(prov)
+
+        # Assign each LLM review slot individually so no provider exceeds its remaining capacity.
+        remaining_map: dict[str, float] = {
+            p: float(max(0, (self.get_cap(p) or 0) - self.get_usage_today(p)))
+            for p in usable
+        }
+        for p in uncapped:
+            remaining_map[p] = float("inf")
+
+        eligible_pool = [*usable, *uncapped]
+        assigned_slots: list[str] = []
+        cursor = 0
+        for _ in range(slots_needed):
+            chosen: str | None = None
+            for offset in range(len(eligible_pool)):
+                cand = eligible_pool[(cursor + offset) % len(eligible_pool)]
+                if remaining_map[cand] >= per_check:
+                    chosen = cand
+                    cursor = (cursor + offset + 1) % len(eligible_pool)
+                    break
+            if chosen is None:
+                break
+            assigned_slots.append(chosen)
+            if remaining_map[chosen] != float("inf"):
+                remaining_map[chosen] -= per_check
+
+        total_needed = slots_needed * per_check
+        deterministic_only = (cloud_checked > 0 and len(usable) == 0 and len(uncapped) == 0) or (
+            bool(eligible_pool) and len(assigned_slots) < slots_needed
+        )
+        if cloud_checked == 1 and near_cap and not uncapped:
+            deterministic_only = True
+
+        hud_warning: str | None = None
+        if deterministic_only or near_cap:
+            flagged = ", ".join(near_cap) if near_cap else ", ".join(providers)
+            hud_warning = (
+                f"Boss, token budget near-hit ({flagged}) — "
+                "Plan Review deterministic-only fallback active hai."
+            )
+
+        return {
+            "allow_llm_checks": not deterministic_only,
+            "deterministic_only": deterministic_only,
+            "usable_providers": usable,
+            "uncapped_providers": uncapped,
+            "assigned_providers": assigned_slots,
+            "near_cap_providers": near_cap,
+            "estimated_total_tokens": total_needed,
+            "hud_warning": hud_warning,
+        }
+
     def record_usage(
         self,
         provider: str,

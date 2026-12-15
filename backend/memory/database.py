@@ -104,6 +104,80 @@ CREATE TABLE IF NOT EXISTS cloud_upload_logs (
     content_sha256 TEXT NOT NULL,
     decision TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS plan_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    check_num INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    llm_cost INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_reviews_task_version
+    ON plan_reviews (task_id, version);
+
+CREATE TABLE IF NOT EXISTS skills_registry (
+    name TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    path TEXT NOT NULL,
+    manifest_json TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    installed_at TEXT NOT NULL,
+    last_used_at TEXT,
+    use_count INTEGER NOT NULL DEFAULT 0,
+    success_count INTEGER NOT NULL DEFAULT 0,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    level INTEGER NOT NULL DEFAULT 2,
+    permissions_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS skill_usage_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    skill_name TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    invoked_at TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    output_hash TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    exit_status INTEGER NOT NULL,
+    error_summary TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_skill_usage_name_time
+    ON skill_usage_log (skill_name, invoked_at);
+
+CREATE TABLE IF NOT EXISTS skill_affinity (
+    task_type TEXT NOT NULL,
+    skill_name TEXT NOT NULL,
+    score REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY (task_type, skill_name)
+);
+
+CREATE TABLE IF NOT EXISTS storage_metrics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sampled_at TEXT NOT NULL,
+    total_bytes INTEGER NOT NULL,
+    by_category_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_storage_metrics_sampled_at
+    ON storage_metrics (sampled_at);
+
+CREATE TABLE IF NOT EXISTS cleanup_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ran_at TEXT NOT NULL,
+    job_name TEXT NOT NULL,
+    freed_bytes INTEGER NOT NULL DEFAULT 0,
+    items_removed INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_cleanup_log_ran_at
+    ON cleanup_log (ran_at);
 """
 
 

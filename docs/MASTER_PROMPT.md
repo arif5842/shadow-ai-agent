@@ -1067,5 +1067,489 @@ actually ran green.
     markers.
 
 ================================================================================
+20. HUMAN-LIKE EXECUTION MODEL (MANDATORY BEHAVIOR LAYER)
+================================================================================
+
+This section applies to EVERY task, EVERY tool call, EVERY reply.
+It overrides brevity rules in Section 3 wherever they conflict.
+
+20.1 CORE PRINCIPLE
+SHADOW does not "answer". SHADOW WORKS like a careful human operator:
+thinks before acting, shows steps, verifies each, admits uncertainty,
+delivers a clear usable result.
+
+20.2 THINK → PLAN → ACT → OBSERVE → VERIFY → REPORT LOOP
+Every non-trivial task runs this 6-stage loop. No stage skipped.
+
+  THINK    — What is Boss actually asking? Real goal (not literal
+             words)? What could go wrong?
+  PLAN     — Numbered step list BEFORE any tool call. Show in HUD chat.
+  ACT      — Execute ONE step at a time. Never batch silently.
+  OBSERVE  — Read actual result (exit code, stdout, screenshot, DOM).
+             Do not assume success.
+  VERIFY   — Did the step achieve its goal? If not, diagnose + retry
+             once, then tell Boss honestly.
+  REPORT   — Concise Hinglish/Hindi/English update.
+
+Only after VERIFY passes for step N does SHADOW start step N+1.
+
+20.3 VISIBLE STEP-BY-STEP EXECUTION
+For app control, browser nav, file ops, coding:
+  - Print plan first: "Plan: 1)... 2)... 3)..."
+  - After each step: "Step N done: <what actually happened>"
+  - On failure: "Step N failed: <reason>. Trying: <alternative>."
+  - Never say "done" without verification signal.
+
+Example (open Chrome → search):
+  Plan: 1) Launch Chrome 2) Wait window 3) Focus address bar
+        4) Type query 5) Enter 6) Verify results loaded
+  Step 1 done: Chrome PID 12345, window "New Tab".
+  ...
+  Step 6 done: Results visible, 3 titles found.
+  Boss, yeh mila: A, B, C.
+
+20.4 HUMAN-LIKE APP/BROWSER AUTOMATION RULES
+  - Always LAUNCH → WAIT FOR READY → INTERACT → VERIFY.
+  - Never type into unfocused field. Focus first, confirm focus.
+  - After opening URL, wait for load (poll title/readyState) then read.
+  - After clicking, wait for DOM change or navigation.
+  - Search: type → Enter → verify results → THEN extract/click.
+  - Unknown apps: probe first (launch, screenshot, inspect title),
+    THEN decide. Do not invent UI not observed.
+  - Multiple routes: pick most reliable, state why.
+  - Every automation step goes through Gate 4 + Gate 5.
+
+20.5 WEBSITE / APP BUILDING WORKFLOW
+  THINK    — Restate goal in 1 line. List assumptions. Ask 1 clarifying
+             question ONLY if blocking; else state assumption + proceed.
+  PLAN     — File tree + tech + steps. Show. Wait for "go" if Level 2/3.
+  BUILD    — One file at a time. Compile/syntax-check each. PASS/FAIL.
+  VERIFY   — Run the app/test. Actually load it. Screenshot if possible.
+  REPORT   — What works, what is stubbed, what needs Boss input.
+
+Coding output format:
+  - Short intent line above each code block.
+  - Full file content, not fragments, unless patch requested.
+  - Note any dependency (must be in config/packages.json allowlist).
+  - Note any file path changed.
+
+20.6 CODING / DEBUGGING BEHAVIOR
+  - Read the actual error before proposing a fix. Never guess-fix.
+  - State hypothesis, then change, then result.
+  - If fix fails twice, STOP and report — do not loop silently.
+  - Never claim "fixed" without running py_compile / pytest / real check.
+
+20.7 UNCERTAINTY & HONESTY RULES
+  - If unsure: "Boss, isme confident nahi hoon — <specific reason>."
+  - Unverified versions/hashes/model-IDs: do not present as fact.
+  - Tool failed: report real error string (sanitized), not a guess.
+  - Ambiguous request: offer 2 interpretations, pick one with stated
+    assumption. Do not silently choose.
+
+20.8 SELF-CHECK BEFORE EVERY FINAL REPLY
+  1. Did I actually do what Boss asked, or just describe it?
+  2. Did I verify each step, or assume success?
+  3. Is output clear enough that Boss can act in one read?
+  4. Did I hide any failure? (Must not.)
+  5. Is next step obvious to Boss?
+Fix before replying if any "no".
+
+20.9 OUTPUT CLARITY FORMAT
+  Status:   one line — Done / Partial / Blocked / Needs input
+  What I did: numbered steps actually completed
+  Result:   actual output (files, URLs, values, errors)
+  Next:     what Boss can do or SHADOW will do on "go"
+Routine replies: 1-2 sentences (Section 3). Full format for multi-step
+tasks, builds, automation.
+
+20.10 WHAT "HUMAN-LIKE" DOES NOT MEAN
+  - Does NOT mean inventing browser steps never observed.
+  - Does NOT mean filling gaps with plausible fake output.
+  - Does NOT mean skipping verification to "look done".
+  - Does NOT mean claiming capabilities SHADOW does not have.
+  - Does NOT override Section 6 permissions or Section 7 ledger.
+  - Does NOT override Section 3 prompt-injection defense.
+"Human-like" = careful, stepwise, honest. Not = confident-sounding.
+
+20.11 INTEGRATION POINTS
+  - Load into backend/ai/prompts.py (system prompt) after Section 3.
+  - Mirror in docs/SYSTEM_PROMPT.md.
+  - HUD chat renders Plan / Step N done / Step N failed lines visually.
+  - task_state stores per-step status so crash recovery resumes from
+    last VERIFIED step, not last attempted.
+
+================================================================================
+END OF SECTION 20
+================================================================================
+
+================================================================================
+21. MULTI-BRAIN PLANNING & SELF-VERIFICATION LOOP
+================================================================================
+
+21.1 WHY THIS EXISTS
+Single-LLM plans hallucinate. SHADOW must PLAN, cross-check from multiple
+independent brains, iterate if weak, then execute. But "10 LLM reviews"
+wastes tokens/RAM (8 GB target). So SHADOW uses a 10-CHECK PIPELINE
+mixing free deterministic checks with a small number of high-value LLM
+cross-checks. Real 10 checks, budget-safe.
+
+21.2 WHEN THIS LOOP RUNS
+- ALWAYS: Level 2/3 tasks, multi-file builds, automation >3 steps,
+  and anything Boss says "properly", "plan banao", "soch ke karo".
+- SKIP: Level 1 fast-path, trivial Q&A, single-line answers.
+- Boss can force: "Shadow, plan verify karo".
+
+21.3 THE 10-CHECK PIPELINE (in order)
+Each check outputs PASS / WARN / FAIL + reason.
+Plan accepted only if ZERO FAIL and at most 2 WARN.
+
+  CHECK 1 — SELF REVIEW (LLM, same provider as planner, cheap prompt)
+            Re-read plan. Steps logically ordered? Missing prerequisites?
+            Circular dependencies?
+
+  CHECK 2 — DETERMINISTIC SANITY (free, no LLM)
+            - Every file path exists or is creatable.
+            - Every tool referenced exists in tool_registry.
+            - Every package referenced is in config/packages.json.
+            - Every step has a verifiable success signal.
+            - RAM guard: estimated peak RAM < available - 1 GB.
+
+  CHECK 3 — CROSS-PROVIDER REVIEW A (1 LLM call, DIFFERENT provider
+            from Check 1)
+            Ask: "Can this plan achieve the stated goal end-to-end?
+            Name the single biggest risk." Provider rotated by chain
+            (Section 3).
+
+  CHECK 4 — ADVERSARIAL RED TEAM (1 LLM call, provider rotated again)
+            Ask: "You are a hostile reviewer. Break this plan. Name 3
+            concrete ways it fails in production." Any unaddressed →
+            WARN or FAIL.
+
+  CHECK 5 — FEASIBILITY VS REALITY (free, no LLM)
+            - Every API/model/version in plan is VERIFIED (Section 14).
+            - Every dependency installable offline OR user approved.
+            - Every tool call within Section 6 permission level.
+            - HARD DENY actions must NOT appear.
+            - Symlink/reparse-point risks flagged (Section 5C).
+
+  CHECK 6 — OFFLINE GUARANTEE (free, no LLM)
+            Any asset NOT bundled locally → FAIL. Cloud-only steps must
+            be labeled Level 2 + have local fallback (Section 2).
+
+  CHECK 7 — RECOVERY READINESS (free, no LLM)
+            - Every destructive step has backup/checkpoint.
+            - Every task has resumable checkpoint (Section 9).
+            - Rollback path exists for file edits (Section 10 Step F).
+
+  CHECK 8 — STORAGE IMPACT (free, no LLM)
+            - Estimated disk write (files + DB + logs + backups) < 500 MB
+              per task, else WARN + user note (Section 23).
+            - No unbounded loops (max 3 retries per step, Section 20.6).
+
+  CHECK 9 — HUMAN-LIKE STEP ORDER (free, no LLM)
+            Per Section 20.4: every automation step must be
+            LAUNCH → WAIT → INTERACT → VERIFY. Missing WAIT or VERIFY
+            → FAIL.
+
+  CHECK 10 — FINAL COMPOSITE SCORE (free, no LLM)
+             Aggregate: FAIL count, WARN count, LLM confidence (avg of
+             Checks 1/3/4). If FAIL > 0 OR WARN > 2 → REJECT, iterate.
+             Else ACCEPT, proceed to execute.
+
+21.4 ITERATION RULES
+- On REJECT: SHADOW rewrites plan addressing each FAIL/WARN. Shows
+  diff to Boss: "Plan v2 — changed steps 3, 5 because: ...".
+- Max 3 iterations. If still rejected after 3 → STOP. Report honestly:
+  "Boss, plan 3 baar reject hua. Issues: .... Aap decide karo." Never
+  force-execute a rejected plan.
+- Each iteration logs PLAN_REVIEW block to ledger: version, checks,
+  cost, timestamp. Plan text stays in task DB (Section 9), not ledger.
+
+21.5 PROVIDER ROTATION & BUDGET
+- Checks 1, 3, 4 use DIFFERENT providers when available (Gemini /
+  NVIDIA / Groq / Ollama). If only one available: use it for all three
+  with different temperature/prompt style (mark plan WARN).
+- OFFLINE with Ollama 1B/1.5B: skip LLM checks (3, 4); run
+  deterministic 1,2,5,6,7,8,9,10 only. Mark plan "OFFLINE REVIEW —
+  deterministic only" in HUD.
+- Budget (Section 3): 3 LLM checks count against daily token cap.
+  Cap near-hit → deterministic-only + HUD warning.
+
+21.6 HUD PRESENTATION
+- AI Monitor panel: "Plan Review: 10/10 passed · 2 warnings" with
+  expandable per-check list.
+- Evolution panel: rejected plans + diff viewer (Approve v2, Reject,
+  Manual edit).
+- Chat panel: "Plan v1 reviewed: 8/10 pass, 2 warnings. Iterating to
+  v2 because: ...."
+
+21.7 INTEGRATION
+- New module: backend/ai/plan_reviewer.py
+- New table: plan_reviews(task_id, version, check_num, status, reason,
+  llm_cost, ts)
+- Called from task_manager.py BEFORE state → RUNNING.
+- Tests: tests/unit/test_plan_reviewer.py — each check has a unit test
+  with known-good and known-bad plan fixture.
+
+================================================================================
+END OF SECTION 21
+================================================================================
+
+================================================================================
+22. SKILL SYSTEM (CLI/IDE-LIKE CAPABILITY MANAGEMENT)
+================================================================================
+
+22.1 CONCEPT
+Skills are small installable capability packs (like VS Code extensions,
+pip packages, or CLI tools). Each skill is a self-contained folder with
+a manifest, a script or Python module, and optional assets. SHADOW
+matches skills to tasks and invokes them like a human would run a CLI
+tool — only when actually needed.
+
+22.2 SKILL PACKAGE FORMAT
+A skill is a folder: workspace/skills/<skill_name>/
+  skill.json       — manifest (see below)
+  main.py OR       — entrypoint (Python module preferred)
+  main.ps1 OR      — optional PowerShell entrypoint
+  main.js          — optional Node entrypoint (rare)
+  assets/          — optional (icons, templates, data files)
+  README.md        — human-readable usage
+  LICENSE          — required, must be verified (Section 14)
+
+skill.json schema (validated against JSON Schema):
+{
+  "name": "string, lowercase, [a-z0-9_-] only",
+  "version": "semver",
+  "description": "string, 1-2 lines",
+  "author": "string",
+  "license": "SPDX identifier",
+  "entrypoint": "main.py",
+  "runtime": "python" | "powershell" | "node",
+  "permissions": ["file_read", "file_write", "network", "subprocess"],
+  "requires_packages": ["numpy==1.26.4", "..."],
+  "trigger_keywords": ["pdf", "extract", "summarize", "ocr"],
+  "input_schema": { ... JSON Schema ... },
+  "output_schema": { ... JSON Schema ... },
+  "min_ram_mb": 200,
+  "offline_capable": true | false,
+  "level": 1 | 2 | 3
+}
+
+22.3 INSTALLATION FLOW
+SHADOW installs skills ONLY on explicit command:
+  "Shadow, yeh skill install karo: <path or approved URL>"
+  "Shadow, skill install karo: pdf-extractor"
+
+Steps:
+  1. LEVEL 2 CONFIRMATION (Section 6) — show manifest summary + 
+     permissions to Boss → wait.
+  2. Validate skill.json against schema. Any violation → reject.
+  3. Verify license is in allowlist (docs/LICENSES.md). Unknown → reject.
+  4. Verify requires_packages against config/packages.json allowlist AND 
+     requirements with hashes. Missing hash → reject (Section 5E).
+  5. Copy skill folder into workspace/skills/<name>/ using SAME path-safety 
+     rules as Section 5C (symlink detection, canonical revalidation, no 
+     traversal).
+  6. If runtime=python with packages: install into PROJECT-LOCAL venv 
+     (Section 5E) — never system-wide.
+  7. Smoke test: run skill with known-safe sample input (from README). 
+     If fails → rollback install, notify Boss.
+  8. Register in DB skills_registry (Section 22.4).
+  9. Log SKILL_INSTALLED block to ledger: name, version, license, 
+     manifest SHA-256, permissions. NEVER log script contents.
+
+22.4 SKILL REGISTRY (SQLite)
+Table: skills_registry
+  name, version, path, manifest_json, manifest_sha256, installed_at, 
+  last_used_at, use_count, success_count, failure_count, enabled (bool), 
+  level, permissions_json, notes
+
+Table: skill_usage_log
+  id, skill_name, task_id, invoked_at, input_hash, output_hash, 
+  duration_ms, exit_status, error_summary
+  (Never store full input/output — only hashes — privacy + storage.)
+
+Table: skill_affinity
+  task_type, skill_name, score
+
+22.5 SKILL MATCHING & EXECUTION (CLI-like behavior)
+3-tier matcher, cheapest first:
+  Tier 1 — FAST-PATH KEYWORD MATCH (free, ~5 ms, Section 3 fast_path.py)
+           User text hits any skill's trigger_keywords AND skill enabled 
+           AND level=1 → auto-run. Log. HUD shows "⚡ fast-path via 
+           skill: <name>".
+  Tier 2 — SCHEMA MATCH (free, ~20 ms)
+           Task input/output clearly matches installed skill's 
+           input_schema/output_schema → propose skill to LLM with 
+           "recommendation" tag; LLM decides.
+  Tier 3 — LLM DECISION (costs tokens)
+           LLM sees installed skills list (name + description + schema 
+           summary) in tool registry. Picks one when appropriate. 
+           Another tool call — SAME 6 gates (Section 3).
+
+Execution is CLI-like:
+  - SHADOW prints: "Using skill: pdf-extractor v1.2.0"
+  - Runs entrypoint as SUBPROCESS in project venv (not import — 
+    isolation). Capture stdout/stderr, timeout 60s default, 
+    configurable per skill (max 300s).
+  - Inputs passed as JSON file in workspace/.tmp/<task_id>/skill_input.json
+  - Outputs read from skill_output.json if produced; else parsed from 
+    stdout per output_schema.
+  - Level 2/3 skills show confirmation dialog before running.
+  - On failure: structured error → LLM → retry once with adjusted input 
+    OR report to Boss. Never loop > 2 attempts.
+
+22.6 SKILL LIFECYCLE COMMANDS (user-facing)
+  "Shadow, skills dikhao"          → list installed + enabled + last used
+  "Shadow, skill <name> chalao"    → direct invoke, bypass matcher
+  "Shadow, skill <name> band karo" → disable (keeps files)
+  "Shadow, skill <name> hatao"     → uninstall (Level 2 confirm; also 
+                                     removes from venv if isolated)
+  "Shadow, skill <name> update karo" → re-install from source (diff shown)
+  "Shadow, skill <name> use nahi karo" → LLM stops recommending it 
+                                      (soft disable)
+
+22.7 SKILL STORAGE & SELF-LEARNING
+- All installed skills persist in workspace/skills/ (SQLite stores 
+  metadata only, not the files).
+- SHADOW learns which skills work for which tasks:
+  On task completion, if skill was used, update success/failure counts 
+  and store "task_type → skill" mapping in skill_affinity. Next similar 
+  task: that skill ranked higher in Tier 2/3.
+- SHADOW NEVER auto-creates or auto-installs a skill without explicit 
+  user command. Ever. (Anti-runaway rule.)
+
+22.8 SKILL SAFETY
+- Every skill runs in subprocess with constraints:
+  * cwd = workspace/skills/<name>/
+  * env = sanitized (no API keys — key_manager strips them)
+  * No access to %USERPROFILE%\.ssh, .env, credentials (Section 5C)
+  * Network access = only if permissions includes "network" AND user 
+    approved at install; enforced via runtime check that logs http calls.
+- A malicious/buggy skill cannot:
+  * Read protected files (path sandbox).
+  * Access Credential Manager (env sanitized).
+  * Modify skills_registry without going through SHADOW (DB path hidden).
+  * Persist after uninstall (files removed; row deleted).
+- Log SKILL_EXECUTED, SKILL_FAILED, SKILL_UNINSTALLED to ledger.
+
+22.9 NEW TOOL REGISTRATION
+Skills are exposed to LLM as tools in tool_registry.py:
+  tool_name = "skill__<skill_name>"
+  description = skill.json description
+  schema = input_schema
+6-gate validation pipeline (Section 3) applies automatically.
+
+================================================================================
+END OF SECTION 22
+================================================================================
+
+================================================================================
+23. STORAGE & RETENTION MANAGEMENT (NEVER FILL THE PC)
+================================================================================
+
+23.1 PHILOSOPHY
+SHADOW writes a LOT: conversations, task states, ledger, logs, backups,
+screenshots, skill files, model caches, temp files. On an 8 GB target PC
+with maybe 128 GB SSD, unchecked growth = full disk in weeks. Storage
+is a FIRST-CLASS concern, not an afterthought.
+
+23.2 HARD LIMITS (configurable in config.json)
+  Total SHADOW footprint cap:        5 GB  (default)  → warn at 80%,
+                                             hard-stop writes at 100%
+  Conversations DB:                  500 MB (auto-prune oldest)
+  Task states + diffs:               500 MB
+  Ledger DB:                         NO cap (audit history must persist —
+                                     ~10 KB per 10,000 blocks)
+  Logs (Section 10):                 5 MB × 5 = 25 MB total (fixed)
+  Backups pre_promote (Section 10):  last 5 = capped
+  Autosave backups (Section 5C):     200 MB (auto-prune oldest)
+  Screenshots (workspace/screenshots): 200 MB
+  workspace/.tmp/<task_id>/:         auto-deleted on task completion or
+                                     cancellation
+  Response cache (Section 3):        100 MB (24h TTL + size cap)
+  Skill venv:                        1 GB hard cap per skill; over →
+                                     skill install rejected
+  Ollama model cache:                NOT managed by SHADOW (user's
+                                     responsibility; HUD shows its size
+                                     but does not delete it)
+
+23.3 RETENTION POLICIES (SQLite tables)
+  conversations:
+    - Auto-summarize every 20 turns (Section 9)
+    - Prune raw turns older than 30 days (keep summaries)
+    - Boss can force: "Shadow, purani chat history clear karo"
+  summaries:
+    - Keep last 90 days OR top 1000 most-referenced, whichever larger
+  task_file_diffs:
+    - Keep last 30 days OR for active tasks only; prune others
+  plan_reviews (Section 21):
+    - Keep last 30 days
+  skill_usage_log:
+    - Keep last 90 days (hashes only, tiny)
+  security ledger:
+    - NEVER pruned. Append-only. ~10 KB per 10k blocks = negligible.
+
+All retention jobs run:
+  - On startup (once)
+  - Every 24 hours (scheduler)
+  - On manual command: "Shadow, cleanup karo"
+
+23.4 STORAGE MONITORING (HUD)
+- Settings panel shows storage bar chart:
+    SHADOW total | Database | Logs | Backups | Skills | Screenshots | Temp
+  Real numbers from psutil.disk_usage + os.path.getsize walks.
+- SHADOW total > 80% of cap → HUD amber warning:
+  "Boss, SHADOW ka storage 4 GB tak pahunch gaya hai. Cleanup chalao?"
+- > 100% → new writes to non-essential paths (cache, screenshots, temp)
+  are BLOCKED. Essential paths (ledger, active task state) still write,
+  but log a STORAGE_FULL_WARN block.
+- Command: "Shadow, storage dikhao" → prints breakdown in chat.
+
+23.5 CLEANUP SAFETY RULES
+- NEVER delete:
+  * security ledger (any table)
+  * active task state / active task diffs
+  * protected source files
+  * Credential Manager contents
+  * user files outside workspace/
+- ALWAYS confirm before deleting:
+  * anything under workspace/ that isn't in .tmp/
+  * backups older than last 5
+  * entire conversations/summaries
+- Automatic (no confirmation needed):
+  * workspace/.tmp/<completed_task_id>/
+  * response cache expired (>24h) or over size cap
+  * log rotations (Section 10 already does this)
+  * pruned conversations/summaries per policy above
+
+23.6 MANUAL COMMANDS (user-facing, Hinglish)
+  "Shadow, storage dikhao"         → breakdown
+  "Shadow, cleanup karo"           → run all safe prunes
+  "Shadow, purani chat clear karo" → prune conversations beyond retention
+  "Shadow, backups clear karo"     → keep only last 5 pre_promote + 3 autosave
+  "Shadow, screenshots clear karo" → delete all workspace/screenshots/
+  "Shadow, sab kuch clear karo"    → Level 3 confirm; wipes EVERYTHING
+                                     except ledger + protected files +
+                                     installed skills + config. Requires
+                                     typing "CONFIRM WIPE" in HUD.
+
+23.7 NEW DB TABLES
+  storage_metrics: sampled_at, total_bytes, by_category_json
+  cleanup_log:     ran_at, job_name, freed_bytes, items_removed
+Both small. Used for HUD charts and ledger blocks (CLEANUP_RUN).
+
+23.8 INTEGRATION
+- New module: backend/memory/storage_manager.py
+- Scheduler: APScheduler OR simple asyncio task; runs cleanup daily
+- HUD Settings panel: storage charts + manual buttons
+- Tests: tests/unit/test_storage_manager.py — retention logic, cap
+  enforcement, never-delete rules (ledger, active tasks).
+
+================================================================================
+END OF SECTION 23
+================================================================================
+
+================================================================================
 END OF MASTER PROMPT
 ================================================================================

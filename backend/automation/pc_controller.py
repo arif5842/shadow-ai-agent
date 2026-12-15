@@ -170,6 +170,11 @@ class PCController:
         return False
 
     def _match_approved_root(self, candidate: Path) -> Path | None:
+        abs_candidate = Path(os.path.abspath(str(candidate)))
+        for root in self._roots:
+            abs_root = Path(os.path.abspath(str(root)))
+            if abs_candidate.is_relative_to(abs_root):
+                return root
         resolved = candidate.resolve(strict=False)
         for root in self._roots:
             if resolved.is_relative_to(root):
