@@ -12,6 +12,7 @@ venv/
 database/*.db
 database/*.db-wal
 database/*.db-shm
+database/*.bak-*
 database/shadow.pid
 database/meta.json
 logs/*.log*
