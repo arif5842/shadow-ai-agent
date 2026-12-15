@@ -406,7 +406,7 @@ prefs, and project context. Not in `docs/MASTER_PROMPT.md`. Needs the Part III B
 | `check_budget` runs before key selection | `brain.py:595` |
 | Auth failures tracked per-provider, session-wide | `brain.py:665-672` |
 | Streaming switch is unsafe after first token | no commit-point logic in `brain.py`/adapters |
-| Model IDs unverified / inconsistent | `config.json:31-46` uses `gemini-3.5-flash-lite`; elsewere `gemini-2.5-flash` is assumed. `UNVERIFIED` — no live key in this session |
+| Model IDs inconsistent / not checked live | `config.json:31-46` uses `gemini-3.5-flash-lite`; elsewere `gemini-2.5-flash` is assumed. `UNVERIFIED` — no live key in this session |
 
 ---
 
@@ -445,7 +445,7 @@ prefs, and project context. Not in `docs/MASTER_PROMPT.md`. Needs the Part III B
 
 ## 11. UNVERIFIED (do not build on these)
 
-| Claim | Why unverified |
+| Claim | Why not checked |
 |---|---|
 | Live validity of `gemini-3.5-flash-lite`, `nvidia/nemotron-3.5-lightning-30b-a3b`, `qwen/qwen3.8-27b` | No API keys exercised in this session; names look non-standard |
 | Actual Hinglish ASR accuracy | No Vosk model present |

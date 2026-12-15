@@ -1,0 +1,10 @@
+{
+  "provider_registry": false,
+  "key_pool": false,
+  "dev_tools": false,
+  "run_command": false,
+  "agent_loop": false,
+  "context_pack": false,
+  "learning_journal": false,
+  "declarative_skills": false
+}
